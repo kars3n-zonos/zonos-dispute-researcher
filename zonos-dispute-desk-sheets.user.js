@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zonos Dispute Desk (Sheets)
 // @namespace    zonos-brokerage-sheets
-// @version      8.0.0
+// @version      8.1.0
 // @description  Tools for the Zonos broker portal, built into its own pages: Research in Claude Code (or claude.ai) in the portal's Research tool, with the answer written into the dispute's Notes; a fuller Classify inside the portal's Classify; Entry Assistant in the top bar beside Research, Classify and Quote; the Portal+ queue with search and bulk actions; easier-to-read order pages. Settings are under Manage account > Tools. No keys are built in. Changes the dashboard only through bulk actions you confirm.
 // @homepageURL  https://github.com/kars3n-zonos/zonos-dispute-researcher
 // @supportURL   https://github.com/kars3n-zonos/zonos-dispute-researcher/issues
@@ -91,6 +91,7 @@
     x: ['M18 6 6 18', 'm6 6 12 12'],
     layers: ['m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z', 'm22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65', 'm22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65'],
     columns: ['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M12 3v18'],
+    file: ['M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z', 'M14 2v4a2 2 0 0 0 2 2h4', 'M16 13H8', 'M16 17H8', 'M10 9H8'],
   };
   function svgIcon(paths, cls = '') {
     const NS = 'http://www.w3.org/2000/svg';
@@ -2212,7 +2213,10 @@
     let id = woSubjectMap()[pathId];
     if (!id && /^\d+$/.test(pathId)) id = (woSubjects = GM_getValue(WO_SUBJECT_KEY, {}))[pathId];   // learned in another tab
     if (!id && /^\d+$/.test(pathId) && /^\/entry-writer-queue\/DUTY_DISPUTE_REVIEW\//.test(location.pathname)) {
-      id = (clean(document.querySelector('main h1')?.textContent).match(/^duty_dispute_(?!item_)[A-Za-z0-9]+$/) || [])[0];
+      // The id line above the heading ("Duty dispute · duty_dispute_… [copy]"); the heading itself was the id before 8.1.0
+      const idLine = document.querySelector('main button[aria-label="Copy dispute id"]')?.parentElement;
+      id = [...(idLine?.querySelectorAll('span') || []), document.querySelector('main h1')]
+        .map(el => (clean(el?.textContent).match(/^duty_dispute_(?!item_)[A-Za-z0-9]+$/) || [])[0]).find(Boolean);
     }
     return id || pathId;
   }
@@ -3876,7 +3880,7 @@
         ... on Entry { id } ... on Consignment { id } ... on ConsignmentGreenLightFinding { id }
         ... on Consolidation { id masterBillNumber consolidationOrganizationId: organizationId }
         ... on BrokerageDutyDispute { id status organizationId trackingNumber deadline { expiresAt }
-          receiver { person { companyName firstName lastName } } items { original { description } claims { type } } }
+          receiver { person { companyName firstName lastName } } items { original { description } claims { type brokerAdded } } }
       }
       rejections { detail stream sourceCbpEvent { id cbpCode description severity } }`;
     const LIST_PLAIN = `query BrokerageWorkOrders($first: Int, $after: String, $filter: BrokerageWorkOrderFilter) {
@@ -3975,7 +3979,16 @@
       return { done, failed };
     }
 
-    return { mode, gql, gqlLoose, me, workOrders, search, orgNames, orgs, act };
+    // The portal's research pages as its queue reads them: { pageId: { subject, hasNotes } } (the Subject someone set,
+    // shown in place of the item's name, and whether it has notes)
+    async function researchIndex() {
+      const res = await W.fetch('/api/research/index?view=queue', { credentials: 'same-origin', headers: { 'x-app-mode': mode() } });
+      if (!res.ok) throw new Error(`The portal answered ${res.status}.`);
+      const j = await res.json();
+      return Object.fromEntries((Array.isArray(j?.rows) ? j.rows : []).filter(r => typeof r?.pageId === 'string')
+        .map(r => [r.pageId, { subject: typeof r.subject === 'string' ? clean(r.subject) : '', hasNotes: r.hasNotes === true }]));
+    }
+    return { mode, gql, gqlLoose, me, workOrders, search, orgNames, orgs, act, researchIndex };
   })();
 
   /* ------------------------------------------------- dashboard: the work queue */
@@ -4023,8 +4036,15 @@
     // subject (rememberSubject below, read back by caseIdOf).
     const at = /^\d+$/.test(String(n.id)) ? n.id : sid;
     rememberSubject(String(n.id), sid);
-    const url = dd ? `/duty-disputes/${sid}`
+    // A dispute opens at its work order too, as the portal's own queue links it (since 8.1.0); /duty-disputes/<id>
+    // only when there's no work order id
+    const url = dd && at === sid ? `/duty-disputes/${sid}`
       : `${QUEUE_PATH}/${n.type}/${encodeURIComponent(at)}${n.consignment?.id ? `?consignment=${n.consignment.id}` : ''}`;
+    // Its research page in the portal (Notes and the Subject shown in the queue), named as the portal names it
+    const subId = typeof n.subject?.id === 'string' ? n.subject.id : '';
+    const page = { DUTY_DISPUTE: dd ? sid : '', ENTRY: subId && `entry.${subId}`, CONSIGNMENT: subId && `consignment.${subId}`,
+      CONSIGNMENT_GREEN_LIGHT_FINDING: n.consignment?.id && `consignment.${n.consignment.id}`, CONSOLIDATION: subId && `consolidation.${subId}`,
+      MANIFEST_LINE: n.subjectKey && `manifest-line.${n.subjectKey}` }[n.subjectType] || '';
     const lines = (n.detail || '').split('\n').map(clean).filter(Boolean);
     const bullet = lines.find(l => /^- /.test(l));
     const fromError = ((n.detail || '').match(/origin [A-Z]{2}: (.+?)(?:;|, path=|\)\]|$)/) || [])[1];
@@ -4039,16 +4059,17 @@
     const due = n.dueDate || n.subject?.deadline?.expiresAt || '';
     const codes = (n.rejections || []).map(r => r.sourceCbpEvent?.cbpCode).filter(Boolean);
     const problem = lines[0] && lines[0] !== title ? lines[0] : (n.rejections?.[0]?.detail || '');
-    // A dispute's claims, the way the portal sums them up: "HS code ×3 · Description ×3"
-    const claimCounts = new Map();
-    for (const i of n.subject?.items || []) for (const c of i.claims || []) claimCounts.set(c.type, (claimCounts.get(c.type) || 0) + 1);
-    const claims = [...claimCounts].map(([t, k]) => `${CLAIM_TYPE_LABELS[t] || human2(t)}${k > 1 ? ` ×${k}` : ''}`).join(' · ');
+    // A dispute's claims, the way the portal's queue sums them up: each kind once ("Country of origin · Questionnaire"),
+    // without the reviewer's own corrections or Not in parcel
+    const claimTypes = new Set();
+    for (const i of n.subject?.items || []) for (const c of i.claims || []) if (!c.brokerAdded && c.type !== 'NOT_IN_PARCEL') claimTypes.add(c.type);
+    const claims = [...claimTypes].map(t => CLAIM_TYPE_LABELS[t] || human2(t)).join(' · ');
     return {
       id: n.id, type: n.type, label: classLabel(n.type), status: n.status, assigneeId: n.assigneeId || '', assigneeName: n.assigneeName || '',
       claimedAt: n.claimedAt, createdMs: Date.parse(n.createdAt) || 0, dueMs: Date.parse(due) || null, stream: n.stream || '',
       escalatedTo: n.escalatedTo || '', escalationNote: n.escalationNote || '', resolution: n.resolution || '', detail: n.detail || '', problem: clean(problem).slice(0, 160),
       title: clean(title).slice(0, 120), items, tracking, entryNo, mbol, ref: tracking || entryNo || mbol || sid, sid, url, orgId, customer: '', consignee,
-      codes, groupKey: n.groupKey || '', claims,
+      codes, groupKey: n.groupKey || '', claims, page,
       // A duty dispute's own status: Resolution failed means it was submitted but the portal couldn't finish resolving it
       resFailed: n.subject?.status === 'RESOLUTION_FAILED',
       // Resolved, auto-resolved or cancelled (found by a search)
@@ -4157,7 +4178,7 @@
   const RESEND_Q = `mutation EntryResend($entryId: ID!, $application: BrokerageAbiSendApplication!, $action: BrokerageAbiSendAction) {
     entryResend(entryId: $entryId, application: $application, action: $action) { id status entryNumber } }`;
   const BULK = [
-    { key: 'claim', label: 'Claim', op: 'BrokerageWorkOrderClaim', verb: 'Claimed', can: (r, me) => r.status === 'OPEN' && !r.assigneeId },
+    { key: 'claim', label: 'Claim', op: 'BrokerageWorkOrderClaim', verb: 'Claimed', can: r => claimable(r) },
     { key: 'release', label: 'Release', op: 'BrokerageWorkOrderRelease', verb: 'Released', can: r => !!r.assigneeId },
     { key: 'wait', label: 'Wait', op: 'BrokerageWorkOrderWait', verb: 'Marked waiting', can: r => r.status === 'OPEN', note: 'optional' },
     { key: 'resume', label: 'Resume', op: 'BrokerageWorkOrderResume', verb: 'Resumed', can: r => r.status === 'WAITING', note: 'optional' },
@@ -4203,10 +4224,12 @@
   // every order in one list instead of pages of 50, sortable columns, search on anything, every customer in the
   // customer filter, rows that open in a new tab with Ctrl-click, details that open at once, claim in one click,
   // select and act on many, and your place (tab, filters, sort, scroll) kept when you come back from an order
+  // What the portal's All Open tab shows (its `claimable` filter, since 8.1.0): open or waiting, nobody's, not escalated
+  const claimable = r => (r.status === 'OPEN' || r.status === 'WAITING') && !r.assigneeId && !r.escalatedTo;
   const CLASSIC_SCOPES = [
     { key: 'mine', label: 'Mine', test: (r, me) => !!me && r.assigneeId === me, desc: 'assigned to you' },
     { key: 'waiting', label: 'Waiting', test: r => r.status === 'WAITING', desc: 'waiting on an answer' },
-    { key: 'unclaimed', label: 'Unclaimed', test: r => r.status === 'OPEN' && !r.assigneeId, desc: 'unclaimed, across all customers' },
+    { key: 'unclaimed', label: 'All Open', test: claimable, desc: 'open to claim, across all customers' },
     { key: 'all', label: 'Everyone', test: () => true, desc: "open or waiting, everyone's" },
     // The portal's own Completed tab (/entry-writer-queue?scope=completed): every resolved and auto-resolved order
     // (a submitted duty dispute's order is auto-resolved), everyone's. Read from the closed orders, not the open ones.
@@ -4224,11 +4247,27 @@
     { key: 'created', label: 'Created', val: r => Object.values(CREATED).filter(c => c.test(r)).map(c => c.label) },
     filterOf('due'), filterOf('assignee'),
   ];
+  // The portal's columns (since 8.1.0): the tracking or entry number is under the subject now, not a column of its own
   const CLASSIC_COLS = [
-    { key: 'type', label: 'Class', width: 168 }, { key: 'status', label: 'Status', width: 140 }, { key: 'title', label: 'Problem' },
-    { key: 'ref', label: 'Subject', width: 164 }, { key: 'customer', label: 'Customer', width: 166 }, { key: 'due', label: 'Due', width: 128 },
-    { key: 'age', label: 'Age', width: 56 }, { key: 'assignee', label: 'Assignee', width: 180 },
+    { key: 'type', label: 'Class', width: 132 }, { key: 'status', label: 'Status', width: 120 }, { key: 'title', label: 'Subject' },
+    { key: 'customer', label: 'Organization', width: 230 }, { key: 'due', label: 'Due', width: 128 },
+    { key: 'age', label: 'Age', width: 56 }, { key: 'assignee', label: 'Assignee', width: 132 },
   ].map(c => ({ ...COLS.find(x => x.key === c.key), ...c }));
+  // The portal's class pills: a short name and a color for each class (Tailwind's: the color's RGB, its 700 shade for
+  // light and 300 for dark)
+  const CLASS_SHORT = { ADCVD_REVIEW: 'AD/CVD', CUSTOMS_DESCRIPTION_REVIEW: 'Description', DENIED_PARTY_REVIEW: 'Denied party', DUTY_DISPUTE_REVIEW: 'Duty dispute',
+    CARRIER_MANIFEST_MISMATCH: 'Manifest mismatch', HS_CODE_REVIEW: 'HS code', VALUE_REVIEW: 'Declared value' };
+  const PILL_COLORS = {
+    amber: ['245 158 11', '#b45309', '#fcd34d'], orange: ['249 115 22', '#c2410c', '#fdba74'], yellow: ['234 179 8', '#a16207', '#fde047'],
+    slate: ['100 116 139', '#334155', '#cbd5e1'], destructive: ['239 68 68', '#b91c1c', '#fca5a5'], rose: ['244 63 94', '#be123c', '#fda4af'],
+    pink: ['236 72 153', '#be185d', '#f9a8d4'], fuchsia: ['217 70 239', '#a21caf', '#f0abfc'], sky: ['14 165 233', '#0369a1', '#7dd3fc'],
+    teal: ['20 184 166', '#0f766e', '#5eead4'], indigo: ['99 102 241', '#4338ca', '#a5b4fc'], cyan: ['6 182 212', '#0e7490', '#67e8f9'],
+    lime: ['132 204 22', '#4d7c0f', '#bef264'], violet: ['139 92 246', '#6d28d9', '#c4b5fd'],
+  };
+  const CLASS_COLORS = { CBP_HOLD: 'amber', CBP_EXAM: 'orange', PGA_HOLD: 'yellow', CBP_CANCELLED: 'slate', UNFILEABLE: 'destructive', ENTRY_REJECTED: 'rose',
+    SUBMISSION_FAILED: 'pink', VALIDATION_BLOCKED: 'fuchsia', HS_CODE_REVIEW: 'sky', CUSTOMS_DESCRIPTION_REVIEW: 'teal', ADCVD_REVIEW: 'indigo',
+    VALUE_REVIEW: 'cyan', DENIED_PARTY_REVIEW: 'lime', DUTY_DISPUTE_REVIEW: 'violet' };
+  const classPillStyle = type => { const c = PILL_COLORS[CLASS_COLORS[type]]; return c ? `--pb:${c[0]};--pl:${c[1]};--pd:${c[2]}` : ''; };
   // Due dates as the portal writes them (it shows the UTC day)
   const CLASSIC_DUE = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   const initials = name => clean(name).split(' ').filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '?';
@@ -4281,9 +4320,15 @@
     .cq-t tr.row.sel td { background: var(--sel); }
     .cq-t tr.row.focus td:first-child { box-shadow: inset 3px 0 0 var(--fg); }
     .cq-pill { display: inline-block; max-width: 100%; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
-    .cq-class, .cq-st-OPEN { color: var(--blue); background: var(--blue-bg); border-color: var(--blue-line); }
-    .cq-st-OPEN { font-weight: 500; }
-    .cq-st-WAITING { color: var(--amber); background: var(--amber-bg); border-color: var(--amber-line); font-weight: 500; }
+    .cq-class { color: var(--pl, var(--fg)); background: rgb(var(--pb, 113 113 122) / .1); border-color: rgb(var(--pb, 113 113 122) / .4); }
+    :host([data-theme="dark"]) .cq-class { color: var(--pd, var(--fg)); }
+    .cq-st { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 11.5px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+    .cq-st .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #a1a1aa; }
+    .cq-st .dot.OPEN { background: #3b82f6; } .cq-st .dot.WAITING { background: #f59e0b; }
+    .cq-st .dot.RESOLVED, .cq-st .dot.AUTO_RESOLVED { background: #22c55e; }
+    .cq-notes { flex: none; display: inline-flex; color: #3b82f6; vertical-align: -2px; margin-left: 6px; }
+    .cq-notes svg { width: 14px; height: 14px; }
+    .cq-who.center { justify-content: center; }
     .cq-esc { color: var(--err); background: var(--red-bg); border-color: var(--red-line); font-weight: 500; margin-left: 4px; }
     .cq-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .cq-line a:hover { text-decoration: underline; }
@@ -4429,8 +4474,10 @@
       S.loading = true; S.error = '';
       if (!quiet) render();
       try {
-        const [me, open, waiting] = await Promise.all([portal.me(), portal.workOrders({ status: 'OPEN' }), portal.workOrders({ status: 'WAITING' })]);
+        const [me, open, waiting, research] = await Promise.all([portal.me(), portal.workOrders({ status: 'OPEN' }), portal.workOrders({ status: 'WAITING' }),
+          portal.researchIndex().catch(() => S.research || {})]);
         S.me = me;
+        S.research = research;
         const rows = [...open, ...waiting].map(queueRow);
         const names = portal.orgs;
         for (const r of rows) r.customer = names[r.orgId] || '';
@@ -4630,7 +4677,7 @@
       const me = S.me?.id;
       const sel = selectedRows();
       const leads = sel.filter(r => !copyIds.has(r.id));
-      const toClaim = sel.filter(r => r.status === 'OPEN' && !r.assigneeId);
+      const toClaim = sel.filter(claimable);
       const theirs = leads.filter(r => r.assigneeId && r.assigneeId !== me);
       return { sel, leads, toClaim, theirs, research: leads.filter(r => !theirs.includes(r) && !r.closed), all: leads.length };
     }
@@ -4919,7 +4966,9 @@
       const due = dueText(r);
       const mine = !!r.assigneeId && r.assigneeId === S.me?.id;
       const open = S.open.has(r.id);
-      const title = r.items.length > 1 ? `${r.items[0]} +${r.items.length - 1} more` : r.title;
+      // The research page's Subject, when someone set one, in place of the item's name (as the portal shows it)
+      const rp = S.research?.[r.page];
+      const title = rp?.subject || (r.items.length > 1 ? `${r.items[0]} +${r.items.length - 1} more` : r.title);
       const claimedAgo = r.claimedAt ? ` · claimed ${ageText(Date.parse(r.claimedAt))} ago` : '';
       const n = 1 + (r._copies?.length || 0);
       const many = n > 1 ? h('span', { class: 'cq-pill cq-many', text: `×${n}`, title: `${n} identical disputes (same company, exactly the same lines, claims and questionnaire answers). Claim, select or open this one, and what you do is done to all ${n}.` }) : null;
@@ -4928,10 +4977,9 @@
         ? h('div', { class: 'cq-who', title: [r.resolverName && `Closed by ${r.resolverName}`, r.resolutionNote].filter(Boolean).join(': ') },
           h('span', { class: 'muted', text: `✓ ${r.resolvedBy && r.resolvedBy === S.me?.id ? 'You' : r.resolverName || 'Closed'}${r.resolvedMs ? ` · ${ageText(r.resolvedMs)} ago` : ''}` }))
         : r.assigneeId
-        ? h('div', { class: 'cq-who', title: `${r.assigneeName || 'Someone'}${claimedAgo}` },
-          h('span', { class: `cq-av${mine ? '' : ' other'}`, text: initials(mine ? S.me?.name || r.assigneeName : r.assigneeName) }),
-          h('span', {}, mine ? 'You' : r.assigneeName || 'Someone', h('span', { class: 'muted', style: 'font-size:12px', text: claimedAgo })))
-        : r.status === 'OPEN'
+        ? h('div', { class: 'cq-who center', title: `${mine ? `You (${S.me?.name || r.assigneeName})` : r.assigneeName || 'Someone'}${claimedAgo}` },
+          h('span', { class: `cq-av${mine ? '' : ' other'}`, text: initials(mine ? S.me?.name || r.assigneeName : r.assigneeName) }))
+        : claimable(r)
           ? h('div', { class: 'cq-who' }, h('button', { class: 'cq-btn', type: 'button', text: n > 1 ? `Claim ${n}` : 'Claim', title: n > 1 ? `Claim all ${n} identical disputes` : 'Claim this order (one click, like the portal\'s own)', onclick: () => claimOne(r) }), h('span', { class: 'muted', text: 'Unclaimed' }))
           : h('span', { class: 'muted', text: 'Unclaimed' });
       return h('tr', { class: `row${S.sel.has(r.id) ? ' sel' : ''}${S.focus === i ? ' focus' : ''}`, tabindex: '-1', 'data-i': String(i),
@@ -4940,15 +4988,16 @@
         h('td', { class: 'cb' }, h('input', { type: 'checkbox', checked: S.sel.has(r.id), 'aria-label': `Select ${r.label} ${r.ref}`, onclick: e => selectClick(r, i, e) })),
         h('td', {}, h('button', { class: 'cq-chev', type: 'button', text: '›', 'aria-expanded': String(open), 'aria-label': open ? 'Hide details' : 'Show details',
           onclick: () => { open ? S.open.delete(r.id) : S.open.add(r.id); render(); } })),
-        h('td', {}, h('span', { class: 'cq-pill cq-class', text: r.label, title: r.label })),
-        h('td', {}, h('div', { class: 'cq-status' }, h('span', { class: `cq-pill cq-st-${r.status}`, text: human2(r.status) }), statusFlags(r))),
+        h('td', {}, h('span', { class: 'cq-pill cq-class', style: classPillStyle(r.type), text: CLASS_SHORT[r.type] || r.label, title: r.label })),
+        h('td', {}, h('div', { class: 'cq-status' }, h('span', { class: 'cq-st', title: human2(r.status) }, h('span', { class: `dot ${r.status}`, 'aria-hidden': 'true' }), human2(r.status)), statusFlags(r))),
         h('td', {},
           h('div', { class: 'cq-line' }, r.createdMs > S.seenAt ? h('span', { class: 'new', title: 'New since your last visit' }) : null, many,
-            h('a', { href: r.url, title: r.items.join(' · ') || r.title, onclick: e => openRow(r, e) }, title)),
-          r.claims || r.problem ? h('div', { class: 'cq-small', title: r.detail || r.claims, text: r.claims || r.problem }) : null),
-        h('td', {},
-          h('div', { class: 'cq-line cq-mono' }, r.ref, h('button', { class: 'copy', type: 'button', title: 'Copy', 'aria-label': `Copy ${r.ref}`, text: '⧉', onclick: () => copy(r.ref, `Copied ${r.ref}`) })),
-          n > 1 ? h('div', { class: 'cq-small', text: `+${n - 1} identical` }) : r.entryNo && r.tracking ? h('div', { class: 'cq-small', text: `Entry ${r.entryNo}` }) : r.mbol && r.ref !== r.mbol ? h('div', { class: 'cq-small', text: `MBOL ${r.mbol}` }) : null),
+            h('a', { href: r.url, title: [rp?.subject, ...r.items].filter(Boolean).join(' · ') || r.title, onclick: e => openRow(r, e) }, title),
+            rp?.hasNotes ? h('span', { class: 'cq-notes', title: 'Research notes attached' }, svgIcon(ICONS.file)) : null),
+          h('div', { class: 'cq-small', title: [r.detail || r.claims, r.ref].filter(Boolean).join(' · ') },
+            [r.claims || r.problem, n > 1 ? `+${n - 1} identical` : ''].filter(Boolean).join(' · '),
+            r.ref ? h('span', { class: 'cq-mono', style: 'font-size:11.5px;margin-left:6px', text: r.ref }) : null,
+            r.ref ? h('button', { class: 'copy', type: 'button', title: 'Copy', 'aria-label': `Copy ${r.ref}`, text: '⧉', onclick: () => copy(r.ref, `Copied ${r.ref}`) }) : null)),
         h('td', {}, h('div', { class: 'cq-line', title: r.customer || r.consignee || '', text: r.customer || r.consignee || '—' }),
           r.customer && r.consignee && r.consignee !== r.customer ? h('div', { class: 'cq-small', title: r.consignee, text: r.consignee }) : null),
         h('td', { class: due.cls === 'err' ? 'cq-due-err' : due.cls === 'warn' ? 'cq-due-warn' : '' },
@@ -5969,8 +6018,8 @@
   };
   const CLAIM_VALUES = 'countryOfOrigin currencyCode declaredValue description dutyExclusion hsCode programId quantity quantityUnit tariffLineCode weight weightUnit';
   const DISPUTE_FIELDS = `id status outcome organizationId
-    items { id disputed questionnaireSessionId original { hsCode description countryOfOrigin }
-      claims { id type justification
+    items { id disputed questionnaireSessionId original { hsCode description countryOfOrigin quantity }
+      claims { id type brokerAdded justification
         proposed { ${CLAIM_VALUES} }
         review { verdict reasons suggestedFix } decision { verdict note adjusted { ${CLAIM_VALUES} } } } }`;
   const sameText = v => clean(String(v ?? '')).toLowerCase();
@@ -6027,17 +6076,23 @@
   // each disputed line's HS code, description, origin, questionnaire answers and claims with the merchant's
   // reasons, all exactly), and its claims in a fixed order, so claim n of one copy is claim n of every other.
   // Only disputes of the same company are ever grouped. A questionnaire that couldn't be read matches nothing.
+  // The reviewer's own corrections (Correct entry, Not in parcel: brokerAdded claims) aren't part of it: they're work
+  // done on the dispute, copied to the others, not what the merchant asked (since 8.1.0).
+  const merchantClaims = i => (i.claims || []).filter(c => !c.brokerAdded && c.type !== 'NOT_IN_PARCEL');
   function disputeShape(d, qa) {
     const claimKey = c => [c.type, ...Object.entries(c.proposed || {}).filter(([, v]) => v != null && v !== '')
       .sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${exactText(v)}`), `why=${exactText(c.justification)}`].join('|');
-    const items = (d.items || []).filter(i => i.disputed || i.claims?.length).map(i => {
+    const items = (d.items || []).filter(i => i.disputed || merchantClaims(i).length).map(i => {
       const o = i.original || {};
-      const claims = (i.claims || []).map(c => ({ c, k: claimKey(c) })).sort((a, b) => a.k.localeCompare(b.k));
+      const claims = merchantClaims(i).map(c => ({ c, k: claimKey(c) })).sort((a, b) => a.k.localeCompare(b.k));
       const head = [exactText(o.hsCode).replace(/\D/g, ''), exactText(o.description), exactText(o.countryOfOrigin), `qa=${i.questionnaireSessionId ? qa[i.questionnaireSessionId] ?? `?${i.questionnaireSessionId}` : ''}`];
       return { i, k: [...head, ...claims.map(x => x.k)].join('§'), claims };
     }).sort((a, b) => a.k.localeCompare(b.k));
-    return { key: [`org=${d.organizationId || `?${d.id}`}`, ...items.map(x => x.k)].join('¶'), slots: items.flatMap(x => x.claims.map(({ c }) => ({ claim: c, item: x.i }))) };
+    return { key: [`org=${d.organizationId || `?${d.id}`}`, ...items.map(x => x.k)].join('¶'), items, slots: items.flatMap(x => x.claims.map(({ c }) => ({ claim: c, item: x.i }))) };
   }
+  // A shape key without its questionnaire answers: the dispute worked as one can have its questionnaire clarified
+  // (a new session) and still be the same dispute as its copies
+  const shapeNoQa = k => String(k || '').replace(/qa=[^§¶]*/g, 'qa=');
   // Another class's order: its company, class, problem text (less the tracking and bill numbers, which every
   // order has its own of) and CBP codes
   const orderShape = r => [`org=${r.orgId || `?${r.id}`}`, r.type, String(r.detail || '').split('\n').filter(l => !/^\s*tracking\b/i.test(l)).join('\n')
@@ -6099,6 +6154,55 @@
     if (!keys) throw new Error(`a changed ${(CLAIM_TYPE_LABELS[type] || human2(type)).toLowerCase()} can't be copied from here`);
     return Object.fromEntries(set.filter(([k]) => keys.includes(k)));
   }
+  // The reviewer's own corrections on an item (Correct entry, Not in parcel), by kind: the latest of each, as the
+  // portal reads them. Each is a claim of its own (brokerAdded), saved as accepted; Restore item denies Not in parcel's.
+  const CORRECTION_FIELDS = { ...ADJUSTED_FIELDS, DUTY_EXCLUSION: ['dutyExclusion'], NOT_IN_PARCEL: [] };
+  function itemCorrections(item) {
+    const last = {};
+    for (const c of item?.claims || []) if (c.brokerAdded) last[c.type] = c;
+    return last;
+  }
+  const correctionValue = c => Object.fromEntries((CORRECTION_FIELDS[c.type] || []).map(k => [k, c.proposed?.[k]]).filter(([, v]) => v != null && v !== ''));
+  const correctionKey = c => (c ? JSON.stringify([c.decision?.verdict || '', Object.entries(correctionValue(c)).map(([k, v]) => [k, String(v)])]) : '');
+  const correctDispute = (id, org, items) => portal.gql('BrokerageDutyDisputeClaimsCorrect',
+    `mutation BrokerageDutyDisputeClaimsCorrect($input: BrokerageDutyDisputeClaimsCorrectInput!) { brokerageDutyDisputeClaimsCorrect(input: $input) { ${DISPUTE_FIELDS} } }`,
+    { input: { id, items } }, asOrg(org)).then(x => x.brokerageDutyDisputeClaimsCorrect);
+  // The worked dispute's items paired with a copy's: the disputed ones by their place in the shape (the same in both),
+  // the others by what they are (HS code, description, origin, quantity), only when that finds exactly one
+  function pairItems(ls, cs, lead, copy) {
+    const pairs = ls.items.map((x, j) => [x.i, cs.items[j]?.i || null]);
+    const used = new Set(pairs.map(([, c]) => c?.id).filter(Boolean));
+    const what = i => { const o = i.original || {}; return [exactText(o.hsCode).replace(/\D/g, ''), exactText(o.description), exactText(o.countryOfOrigin), o.quantity ?? ''].join('§'); };
+    for (const li of lead.items || []) {
+      if (pairs.some(([l]) => l.id === li.id)) continue;
+      const found = (copy.items || []).filter(ci => !used.has(ci.id) && what(ci) === what(li));
+      if (found.length === 1) used.add(found[0].id);
+      pairs.push([li, found.length === 1 ? found[0] : null]);
+    }
+    return pairs;
+  }
+  // Makes a copy's corrections the same as the worked dispute's: what's missing or different is filed (with the same
+  // note), and an item restored there is restored here. Nothing is changed when an item can't be paired.
+  async function copyCorrections(lead, ls, d, s) {
+    const items = [];
+    const deny = [];
+    for (const [li, ci] of pairItems(ls, s, lead, d)) {
+      const want = itemCorrections(li);
+      if (!Object.keys(want).length) continue;
+      if (!ci) throw new Error(`couldn't find its "${clean(li.original?.description).slice(0, 40)}" item to correct`);
+      const have = itemCorrections(ci);
+      const fix = [];
+      for (const [type, c] of Object.entries(want)) {
+        if (correctionKey(c) === correctionKey(have[type])) continue;
+        if (c.decision?.verdict === 'ACCEPTED') fix.push({ type, note: c.justification || c.decision?.note || '', value: correctionValue(c) });
+        else if (c.decision?.verdict === 'DENIED' && have[type]?.decision?.verdict === 'ACCEPTED') deny.push({ claimId: have[type].id, verdict: 'DENIED', note: c.decision.note ?? '', adjusted: null });
+      }
+      if (fix.length) items.push({ itemId: ci.id, corrections: fix });
+    }
+    if (items.length) d = await correctDispute(d.id, d.organizationId, items);
+    if (deny.length) d = await decideDispute(d.id, d.organizationId, deny);
+    return { d, n: items.reduce((a, i) => a + i.corrections.length, 0) + deny.length };
+  }
   // Two decisions are the same when verdict, note and changed value all are
   const decisionKey = d => JSON.stringify([d?.verdict || '', d?.note || '', Object.entries(d?.adjusted || {}).filter(([, v]) => v != null).sort()]);
 
@@ -6126,7 +6230,7 @@
     const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
     const sameCustomer = r => { const want = sameText(customerInput.value); return !want || sameText(r.customer || r.consignee) === want; };
     const wanted = () => S.rows.filter(r => r.type === clsSelect.value && sameCustomer(r));
-    const unclaimed = () => wanted().filter(r => r.status === 'OPEN' && !r.assigneeId).sort((a, b) => (a.dueMs ?? Infinity) - (b.dueMs ?? Infinity));
+    const unclaimed = () => wanted().filter(claimable).sort((a, b) => (a.dueMs ?? Infinity) - (b.dueMs ?? Infinity));
     const mine = () => wanted().filter(r => S.me?.id && r.assigneeId === S.me.id);
     const limit = () => { const n = parseInt(countInput.value, 10); return n > 0 ? n : Infinity; };
     const progress = (d, n) => { bar.hidden = !n || d >= n; bar.firstChild.style.width = `${n ? Math.round(d / n * 100) : 0}%`; };
@@ -6145,7 +6249,7 @@
       const counts = new Map();
       for (const r of rows) {
         const c = counts.get(r.type) || { open: 0, mine: 0 };
-        if (r.status === 'OPEN' && !r.assigneeId) c.open++;
+        if (claimable(r)) c.open++;
         if (r.assigneeId && r.assigneeId === me.id) c.mine++;
         counts.set(r.type, c);
       }
@@ -6467,7 +6571,7 @@
 
   // A dispute's shape key (disputeShape), kept on this computer so stacking identical disputes in the queue is
   // instant after the first time. Only for showing: before anything is copied, every copy is read again.
-  const SHAPES_KEY = 'zt:shapes';
+  const SHAPES_KEY = 'zt:shapes2';   // 8.1.0: shapes leave out the reviewer's corrections, so the old ones are worked out again
   const SHAPE_TTL = 3 * 86400000;
   const shapes = (() => {
     let cache = null;
@@ -6635,7 +6739,8 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     function onReply(op, status, json, vars) {
       if (!batchUnlocked() || status >= 300 || !json?.data || json.errors?.length) return;
       const d = Object.values(json.data)[0];
-      if (op === 'BrokerageDutyDisputeClaimsCorrect' && d?.id) { shapes.forget(d.id); return; }
+      // A correction (Correct entry, Not in parcel, a clarified questionnaire) on a dispute worked as one is copied too
+      if (op === 'BrokerageDutyDisputeClaimsCorrect' && d?.id) { shapes.forget(d.id); if (record(d.id)) queue(d.id, 'decide'); return; }
       if (op === 'BrokerageDutyDisputeClaimsDecide' || op === 'BrokerageDutyDisputeComplete') {
         if (d?.id && record(d.id)) queue(d.id, op === 'BrokerageDutyDisputeComplete' ? 'complete' : 'decide');
         return;
@@ -6752,11 +6857,14 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       say(m, 'Reading the dispute you worked again…');
       const lead = await fetchDispute(m.lead, m.org);
       const ls = await shapeOf(lead);
-      if (ls.key !== m.key) throw new Error(`${m.leadRef} no longer matches the disputes it was stacked with (a line, claim or answer changed there), so nothing was copied.`);
+      // Its own corrections don't count (they're copied), and neither does a clarified questionnaire (it isn't)
+      if (shapeNoQa(ls.key) !== shapeNoQa(m.key)) throw new Error(`${m.leadRef} no longer matches the disputes it was stacked with (a line, claim or answer changed there), so nothing was copied.`);
+      const qaNote = ls.key !== m.key ? ` · Its questionnaire was clarified: that isn't copied, so clarify it on each of the others too.` : '';
       m.leadDone = !DECIDABLE.has(lead.status);
       if (complete && !m.leadDone) throw new Error(`${m.leadRef} isn't submitted, so the others weren't either.`);
       const want = ls.slots.map(s => s.claim.decision);
-      if (!want.some(d => d?.verdict)) return 'No decisions saved on it yet: nothing to copy.';
+      const corrected = (lead.items || []).some(i => (i.claims || []).some(c => c.brokerAdded));
+      if (!want.some(d => d?.verdict) && !corrected) return `No decisions or entry corrections saved on it yet: nothing to copy.${qaNote}`;
       const todo = m.copies.filter(c => m.results[c.id]?.state !== 'completed');
       let n = 0;
       for (let i = 0; i < todo.length && !R.stop; i += 5) {
@@ -6767,6 +6875,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
             if (!DECIDABLE.has(d.status)) { m.results[c.id] = { state: 'closed', why: human2(d.status) }; return; }
             const s = await shapeOf(d);
             if (s.key !== m.key) throw new Error('no longer exactly the same');
+            if (corrected) d = (await copyCorrections(lead, ls, d, s)).d;
             if (s.slots.some((x, j) => want[j]?.verdict && decisionKey(x.claim.decision) !== decisionKey(want[j]))) {
               d = await decideDispute(d.id, d.organizationId, s.slots.map((x, j) => [x, want[j]]).filter(([, w]) => w?.verdict)
                 .map(([x, w]) => ({ claimId: x.claim.id, verdict: w.verdict, note: w.note ?? '', adjusted: adjustedInput(x.claim.type, w.adjusted) })));
@@ -6779,8 +6888,8 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       }
       const counts = {};
       for (const c of m.copies) { const st = m.results[c.id]?.state || 'waiting'; counts[st] = (counts[st] || 0) + 1; }
-      return [R.stop ? 'Stopped.' : '', counts.completed && `${counts.completed} submitted`, counts.decided && `${counts.decided} with the same decisions`,
-        counts.closed && `${counts.closed} already closed`, counts.skipped && `${counts.skipped} left alone (see below)`, counts.waiting && `${counts.waiting} not reached`].filter(Boolean).join(' · ');
+      return [R.stop ? 'Stopped.' : '', counts.completed && `${counts.completed} submitted`, counts.decided && `${counts.decided} with the same ${corrected ? 'corrections and decisions' : 'decisions'}`,
+        counts.closed && `${counts.closed} already closed`, counts.skipped && `${counts.skipped} left alone (see below)`, counts.waiting && `${counts.waiting} not reached`].filter(Boolean).join(' · ') + qaNote;
     }
 
     // ---- the bar at the bottom of the page: on a dispute worked as one, on its copies, and while copying
@@ -6845,7 +6954,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         onCopy ? h('p', { class: 'warn' }, `This ${m.kind === 'party' ? 'review' : 'dispute'} is one of the ${all1} worked as one through `, lead, '. Work that one: what you do there is done here too.')
           : onLead ? h('p', { text: m.kind === 'party'
             ? `Work it here as usual: claim, release, mark waiting, resume, escalate, notes, and Clear or Block (with its note) are each done to the other ${m.copies.length} too. Clear and Block do the others after 5 seconds.`
-            : `Work it here as usual: claim, release, mark waiting, resume, escalate, notes, decisions and Submit are each done to the other ${m.copies.length} too. Submit and Resolve do the others after 5 seconds.` })
+            : `Work it here as usual: claim, release, mark waiting, resume, escalate, notes, Correct entry, Not in parcel, decisions and Submit are each done to the other ${m.copies.length} too. Submit and Resolve do the others after 5 seconds.` })
             : h('p', {}, 'Copying from ', lead, ' to its identical copies.'),
         msg ? h('p', { class: /no longer|isn't|mode, but|nothing was|failed/i.test(msg) ? 'err' : '', text: msg }) : null,
         !busy && m.pending ? h('p', { class: 'warn', text: 'Copying stopped part-way (the page was closed or reloaded).' }) : null,
@@ -7071,7 +7180,8 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
   /* ------------------------------------------- dashboard: the portal's research Notes */
 
   // Each duty dispute has one shared Notes document in the portal's Research tool. Claude's answers go in it by
-  // themselves, through the portal's own notes API (same site, your sign-in, the portal's Live/Test mode), as a section
+  // themselves, through the portal's own research pages API (/api/research/pages/<dispute id>, since 8.1.0; same site,
+  // your sign-in, the portal's Live/Test mode), as a section
   // at the top: "Claude Code research", "Claude Code patent check" or "Claude research (claude.ai)". A new answer replaces
   // its own section and leaves everything else in the notes as it is. Every save names the version it read, so it never
   // overwrites someone's newer save: on a clash it reads again and retries. While someone is typing in the Notes on this
@@ -7081,12 +7191,17 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     const TITLES = { cc: 'Claude Code research', patent: 'Claude Code patent check', ai: 'Claude research (claude.ai)', history: 'Earlier Claude research' };
     const OURS = new Set(Object.values(TITLES).map(t => `## ${t}`));
     const MAX_BYTES = 190 * 1024;   // the portal takes up to 200 KB
+    // A dispute's research page is named by the dispute's id. The old address (/api/research/duty-disputes/<id>) is
+    // only used if the new one is ever missing.
+    let legacy = false;
     async function call(id, method = 'GET', body) {
-      const res = await W.fetch(`/api/research/duty-disputes/${encodeURIComponent(id)}`, {
+      const send = path => W.fetch(`${path}/${encodeURIComponent(id)}`, {
         method, credentials: 'same-origin',
         headers: { 'x-app-mode': portal.mode(), ...(body ? { 'Content-Type': 'application/json' } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
+      let res = await send(legacy ? '/api/research/duty-disputes' : '/api/research/pages');
+      if (res.status === 404 && !legacy) { legacy = true; res = await send('/api/research/duty-disputes'); }
       let data = null;
       try { data = await res.json(); } catch { /* no JSON */ }
       return { status: res.status, data };
@@ -7094,7 +7209,15 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     async function read(id) {
       const r = await call(id);
       if (r.status !== 200) throw new Error(r.data?.error || `the portal answered ${r.status}`);
-      return { body: typeof r.data?.doc?.body === 'string' ? r.data.doc.body : '', etag: r.data?.etag ?? null };
+      const doc = r.data?.doc || {};
+      return { body: typeof doc.body === 'string' ? doc.body : '', subject: typeof doc.subject === 'string' ? doc.subject : '', etag: r.data?.etag ?? null };
+    }
+    // Saves the notes as the portal does: the page's Subject (shown in the queue) kept as it was, and on the dispute's
+    // own work order page, that work order named
+    function write(id, cur, body) {
+      const wm = WORK_ORDER_PATH.exec(location.pathname);
+      const workOrderId = wm?.[1] === 'DUTY_DISPUTE_REVIEW' && /^\d+$/.test(wm[2]) && disputeIdHere() === id ? wm[2] : '';
+      return call(id, 'PUT', { body, subject: cur.subject, etag: cur.etag, ...(workOrderId ? { workOrderId } : {}) });
     }
     // The Notes on this page: wait while they say anything but Saved (someone is typing), at most a minute
     async function settled() {
@@ -7181,7 +7304,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         const room = MAX_BYTES - new Blob([rest]).size - 200;
         if (new Blob([sec]).size > room) sec = `${sec.slice(0, Math.max(0, room))}\n\n*(Cut short to fit the notes. The whole answer is in the case doc.)*\n\n***`;
         const body = `${sec}\n\n${rest.trim()}`.trim() + '\n';
-        const r = await call(id, 'PUT', { body, etag: cur.etag });
+        const r = await write(id, cur, body);
         if (r.status === 409) { await sleep(800); continue; }
         if (r.status < 200 || r.status >= 300) throw new Error(r.data?.error || `the portal answered ${r.status}`);
         refresh();
@@ -7249,7 +7372,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         if (!entries.length && !fresh.length) {
           if (!b) return false;
           const body = [...lines.slice(0, b.start), ...lines.slice(b.end + 1)].join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
-          const r = await call(id, 'PUT', { body, etag: cur.etag });
+          const r = await write(id, cur, body);
           if (r.status === 409) { await sleep(800); continue; }
           if (r.status < 200 || r.status >= 300) throw new Error(r.data?.error || `the portal answered ${r.status}`);
           refresh();
@@ -7284,7 +7407,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
           }
         }
         const body = [...rest.slice(0, at), '', sec, '', ...rest.slice(at)].join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
-        const r = await call(id, 'PUT', { body, etag: cur.etag });
+        const r = await write(id, cur, body);
         if (r.status === 409) { await sleep(800); continue; }
         if (r.status < 200 || r.status >= 300) throw new Error(r.data?.error || `the portal answered ${r.status}`);
         refresh();
@@ -8132,7 +8255,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       const set = k => e => { fm[k] = e.target.value; };
       const countrySel = (k, none) => h('select', { onchange: set(k) }, h('option', { value: '', text: none }),
         COUNTRIES.map(c => [c, regionName(c)]).sort((a, b) => a[1].localeCompare(b[1])).map(([c, n]) => h('option', { value: c, text: n, selected: c === fm[k] })));
-      clFormEl.replaceChildren(
+      clFormEl.replaceChildren(...[
         S.picks.length > 1 ? h('div', { class: 'cl-picks' }, S.picks.map((p, i) => h('button', { class: `dc-chip${S.pick === i ? ' on' : ''}`, type: 'button', text: p.label, title: p.name,
           onclick: () => { S.pick = i; S.form = clFrom(p); S.result = null; S.error = ''; clDraw(); } }))) : null,
         h('div', { class: 'dc-line' }, h('div', { class: 'dc-grid two' },
@@ -8146,7 +8269,8 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         h('div', { class: 'dc-actions' },
           h('button', { class: 'dc-btn', type: 'button', text: S.busy ? 'Classifying…' : 'Classify', disabled: S.busy, onclick: () => clRun() }),
           isCasePage() ? h('button', { class: 'dc-chip', type: 'button', text: 'Fill from this order', onclick: () => renderClassify(true) }) : null,
-          h('button', { class: 'dc-chip ghost', type: 'button', text: 'Clear', onclick: () => { S.form = clEmpty(); S.pick = -1; S.result = null; S.error = ''; clDraw(); } })));
+          h('button', { class: 'dc-chip ghost', type: 'button', text: 'Clear', onclick: () => { S.form = clEmpty(); S.pick = -1; S.result = null; S.error = ''; clDraw(); } })),
+      ].filter(Boolean));
       const r = S.result;
       const out = [];
       if (S.error) out.push(h('p', { class: 'hint err', style: 'margin-top:12px', text: S.error }));
