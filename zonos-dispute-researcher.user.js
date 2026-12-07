@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zonos Dispute Researcher
 // @namespace    zonos-brokerage
-// @version      8.1.0
+// @version      8.2.0
 // @description  Tools for the Zonos broker portal, built into its own pages: Research in Claude Code (or claude.ai) in the portal's Research tool, with the answer written into the dispute's Notes; a fuller Classify inside the portal's Classify; Entry Assistant in the top bar beside Research, Classify and Quote; the Portal+ queue with search and bulk actions; easier-to-read order pages. Settings are under Manage account > Tools. No keys are built in. Changes the dashboard only through bulk actions you confirm.
 // @homepageURL  https://github.com/kars3n-zonos/zonos-dispute-researcher
 // @supportURL   https://github.com/kars3n-zonos/zonos-dispute-researcher/issues
@@ -24,8 +24,7 @@
 // @connect      prod-zonos-brokerage.s3.us-east-2.amazonaws.com
 // @connect      entry.kars3n.com
 // @connect      api.anthropic.com
-// @connect      script.google.com
-// @connect      script.googleusercontent.com
+// @connect      claude.ai
 // @connect      gist.githubusercontent.com
 // @connect      *
 // ==/UserScript==
@@ -45,6 +44,22 @@
   const CHAT_REPLY_PREFIX = 'zdr:chatreply:';   // per chat handoff: { caseId, text, chatUrl, at } or { failed }
   const CHAT_LOG_PREFIX = 'zdr:chatlog:';       // per case: this computer's copy of the thread
   const SITE_PREFIX = 'zdr:site:';
+  // Claude Code research sessions (claude.ai/code/session_…): their answer is read from claude.ai's own Claude Code API,
+  // with this browser's claude.ai sign-in, from the dashboard or from a claude.ai tab open on the session
+  const CC_WANT_PREFIX = 'zdr:ccwant:';       // per session: { at } while its answer is wanted
+  const CC_RESULT_PREFIX = 'zdr:ccresult:';   // per session: { text } or { failed }, read by a claude.ai tab on it
+  const CC_HEADERS = { 'anthropic-version': '2023-06-01' };
+  const ccSessionId = url => (String(url || '').match(/session_[A-Za-z0-9]+/) || [])[0] || '';
+  const ccEventsUrl = sid => `https://claude.ai/v1/code/sessions/${sid}/events?limit=25`;
+  // A session's events (newest first): its last "result" is the session's final message
+  function ccOutcome(j) {
+    const events = (j?.data || []).slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    const res = events.find(e => e.event_type === 'result')?.payload;
+    if (!res) return {};
+    const text = String(res.result || '').trim();
+    if (res.is_error || (res.subtype && res.subtype !== 'success')) return { failed: text.slice(0, 300) || `the session ended (${res.subtype || 'error'})` };
+    return text ? { text } : { failed: 'the session ended without an answer' };
+  }
   const HANDOFF_TTL_MS = 30 * 60 * 1000;
   const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
@@ -173,42 +188,26 @@
   // and ids under Manage account > Tools; they're kept in Tampermonkey storage on that computer. Every part is
   // optional: what isn't set up is left out of the panel instead of failing.
   const CONFIG_KEY = 'zt:config';
-  // The team's built-in values. This file leaves it empty, so the repo holds no keys; the copy published to the team's
-  // install link gets the team sheet's address and secret here (the GitHub Action fills this line from the repo's
-  // secrets). Keep the line exactly as it is.
-  // The team sheet, when built in, is always the one used; anything else set under Settings still wins over the team's.
-  const TEAM = {};
-  // Cases are tracked in the team's Google Sheet: one row per case with a Google Doc of its answers and decisions, plus
-  // its comments, prompts and Claude Code research
-  const trackedIn = 'the Google Sheet';   // where cases are tracked, for the panel's wording
   const CONFIG_DEFAULTS = {
-    entryUrl: TEAM.entryUrl || 'https://entry.kars3n.com',   // the Entry Assistant site
+    entryUrl: 'https://entry.kars3n.com',   // the Entry Assistant site
     routineId: '', routineToken: '',        // Claude Code cloud research: each person's own routine, never the team's
     extraRoutines: '',                      // more of your routines, one per line "<id> <token>": research starts are spread over all of them
-    notesUrl: TEAM.notesUrl || '',                           // shared answers server
-    sheetsUrl: TEAM.sheetsUrl || '', sheetsSecret: TEAM.sheetsSecret || '',   // the team sheet's web app
+    notesUrl: '',                           // shared answers server
     slackSearchUrl: '', slackSearchCallback: '',   // Slack & Front search (access code only): the Slack workflow's webhook, and where it sends results
   };
-  const teamSheet = () => !!(TEAM.sheetsUrl && TEAM.sheetsSecret);
   // A quick patent check's research request is filed with this kind, so it's never mistaken for the case's research
   const PATENT_KIND = 'Patent check';
   const PATENT_KIND_RE = /^patent check/i;
   const cfg = () => {
     const c = { ...CONFIG_DEFAULTS, ...GM_getValue(CONFIG_KEY, {}) };
     for (const k of Object.keys(CONFIG_DEFAULTS)) if (!c[k]) c[k] = CONFIG_DEFAULTS[k];
-    if (teamSheet()) { c.sheetsUrl = TEAM.sheetsUrl; c.sheetsSecret = TEAM.sheetsSecret; }   // one sheet for everyone
     return c;
   };
   const setCfg = patch => GM_setValue(CONFIG_KEY, { ...GM_getValue(CONFIG_KEY, {}), ...patch });
 
-  // The team's edits to the research prompts' fixed text, from the sheet's Prompts tab (one row per piece,
-  // see promptPieces), kept here and refreshed every 10 minutes. A blank row, or none at all, means the
-  // built-in text. Lists are one item per line.
-  const PROMPTS_KEY = 'desk:prompts';
-  const promptTexts = () => GM_getValue(PROMPTS_KEY, null)?.texts || {};
-  const teamText = key => { const t = promptTexts()[key]; return typeof t === 'string' && t.trim() ? t : ''; };
-  const P = (key, text) => teamText(key).trim() || text;
-  const PL = (key, items) => { const t = teamText(key); return t ? t.split('\n').map(l => l.trimEnd()).filter(l => l.trim()) : items; };
+  // The research prompts' fixed text, by piece (the key names the piece; the built-in text is used)
+  const P = (key, text) => text;
+  const PL = (key, items) => items;
   const baseUrl = u => clean(u).replace(/\/+$/, '').replace(/\/api\/v1$/, '');
 
   /* ------------------------------------------------- handoff to claude.ai */
@@ -1150,7 +1149,7 @@
   const entryBase = () => baseUrl(cfg().entryUrl) || CONFIG_DEFAULTS.entryUrl;
   const TOKEN_KEY = 'zdr:entryToken';
 
-  const entryToken = () => GM_getValue(TOKEN_KEY, '') || TEAM.entryToken || '';
+  const entryToken = () => GM_getValue(TOKEN_KEY, '') || '';
 
   // `body`: sent as a POST (the duty calculator); without it, a GET
   async function entryApi(path, timeout = 30000, body = null) {
@@ -1717,8 +1716,7 @@
 
   const SELLER_STEP = "Research the seller: who they are and where they're based, whether they make the item or resell it, and where they ship from. Look at the website's About and Contact pages and the business registry for its country, and check whether the contact email's domain points to a different company. Then look up every supplier, manufacturer or factory named in the documents or on the product: what it makes and where it is.";
 
-  // The dispute prompt's fixed text. Each piece can be edited by the team in the sheet's Prompts tab (see
-  // promptPieces); P and PL give the team's text when there is some, otherwise this.
+  // The dispute prompt's fixed text, by piece (P and PL name each piece).
   const DISPUTE_TEXT = {
     brief: "I'm a customs broker at Zonos handling a duty dispute. Do the fact-finding I'd otherwise do by hand: find out everything that matters about the item and the seller, catch anything that doesn't add up, and work out what proof is still missing. The merchant's claim is context, not the outline: check every fact in it, but research whatever matters for the duty, even if they didn't mention it.",
     rules: [
@@ -2092,7 +2090,7 @@
   }
 
   // The one-sentence answer at the top of every reply: what the panel shows first, and what the cloud
-  // research writes to the case's Answer cell in the sheet. Plain words, the decision and why.
+  // research puts first in Notes. Plain words, the decision and why.
   const FINAL_LABEL = '**Final answer:**';
   // Right under it, always: one sentence of why the decision went that way
   const REASON_LABEL = '**Reasoning:**';
@@ -2747,75 +2745,6 @@
       ...(g.rules ? { rules: PL(`${k}.rules`, g.rules) } : {}), ...(g.header ? { header: PL(`${k}.header`, g.header) } : {}) };
   }
 
-  // Every editable piece, as the rows of the sheet's Prompts tab: { key, group, name, text, about }. Lists are
-  // one item per line. "Set up Prompts" adds the rows that are missing, filled with the built-in text.
-  function promptPieces() {
-    const out = [];
-    const LIST = ' One item per line.';
-    const add = (key, group, name, text, about) => out.push({ key, group, name, text: Array.isArray(text) ? text.join('\n') : text, about: `${about}${Array.isArray(text) ? LIST : ''}` });
-    const D = 'Duty dispute';
-    const step = when => `A "How to research" step in dispute prompts, ${when}.`;
-    add('dispute.brief', D, 'Brief', DISPUTE_TEXT.brief, 'The opening paragraph of every dispute prompt.');
-    add('dispute.rules', D, 'How I handle disputes', DISPUTE_TEXT.rules, 'The rules under "How I handle disputes:".');
-    add('dispute.researchFirst', D, 'Research before you reply', DISPUTE_TEXT.researchFirst, 'The paragraph after the rules.');
-    add('dispute.govOnly', D, 'Government sources: .gov only', DISPUTE_TEXT.govOnly, 'After "Research before you reply", in claude.ai prompts only (Open in claude.ai, Copy prompt), not Claude Code.');
-    for (const [k, name, when] of [
-      ['docs', 'Step: attached documents', 'when files are attached'],
-      ['claimText', "Step: the merchant's claim text", 'when the merchant gave a reason'],
-      ['searches', 'Step: required searches', 'always'],
-      ['factCheck', 'Step: fact-check', 'always'],
-      ['seller', 'Step: the seller', 'always'],
-      ['marketing', 'Step: how it is marketed', 'always'],
-      ['value', 'Step: value claim', 'for a value claim'],
-      ['manufacturer', "Step: manufacturer's page", 'for claims about what the item is, its origin or its duties'],
-      ['hsCode', 'Step: HS code claim', 'for an HS code claim'],
-      ['material', 'Step: what it is made of', 'for product claims, or when metal duties matter'],
-      ['origin', 'Step: country of origin', 'for product claims'],
-      ['chapter99', 'Step: Chapter 99 headings', 'when Chapter 99 headings apply'],
-      ['s232', 'Step: Section 232', 'for a Section 232 claim'],
-      ['rulings', 'Step: CBP rulings', 'for product claims other than an HS code claim'],
-      ['qtyWeight', 'Step: quantity or weight', 'for a quantity or weight claim'],
-      ['platform', "Step: the site's platform", "when the merchant's platform isn't known"],
-      ['redFlags', 'Step: red flags', 'always'],
-      ['skill', 'Step: entry-assistant skill', 'always'],
-      ['calculator', 'Step: duty calculator questions', 'when the duty calculator ran on the line'],
-      ['judge', 'Step: decide', 'always, last (a note to trust the HTS facts is added when there are some)'],
-    ]) add(`dispute.${k}`, D, name, DISPUTE_TEXT[k], step(when));
-    add('dispute.closing', D, 'After the steps', DISPUTE_TEXT.closing, 'The lines after "How to research".');
-    add('dispute.replyRules', D, 'Reply rules', DISPUTE_TEXT.replyRules, 'The rules under "## Reply", before the "For the portal" rule (which is built from the page).');
-    add('dispute.email', D, 'Reply rules: email', DISPUTE_TEXT.email, 'The last reply rules: offering to draft the email to the merchant.');
-    const C = 'Claim checks';
-    for (const [, text, k, name] of CLAIM_CHECKS) add(`check.${k}`, C, name, text, `The "Check:" after a ${name.toLowerCase()} claim in dispute prompts.`);
-    add('check.chapter99', C, 'Chapter 99 code', CHAPTER_99_CHECK, "The check when the merchant's code is a Chapter 99 provision.");
-    add('check.fta', C, 'Free trade agreement', FTA_CHECK, 'The check when the claim names a free trade agreement (USMCA, FTA, preferential).');
-    add('check.section232', C, 'Section 232', SECTION_232_CHECK, 'The check for a Section 232 claim.');
-    add('check.other', C, 'Any other claim', OTHER_CHECK, 'The check for a claim on any other field.');
-    const F = 'Final answer';
-    for (const [type, text] of Object.entries(FINAL_STYLES)) {
-      const name = type === 'DUTY_DISPUTE' ? 'Duty dispute' : type === 'other' ? 'Any other order' : guideFor(type).label;
-      add(`final.${type}`, F, name, text, `How the one-sentence Final answer is worded (${name}). It follows "written as".`);
-    }
-    const S = 'Specialist checks';
-    for (const k of SPEC_ORDER) add(`spec.${k}`, S, SPECIALISTS[k].label, SPECIALISTS[k].text, `The "${SPECIALISTS[k].label}" checks in claude.ai prompts (Open in claude.ai, Copy prompt), for cases the route sends there. Claude Code reads the full playbooks in dispute-desk-cloud instead.`);
-    const Q = 'Entry Writer Queue';
-    add('order.rules', Q, 'How I work these', ORDER_TEXT.rules, 'The rules under "How I work these:" in every queue order prompt (a class\'s own rules follow them).');
-    add('order.researchFirst', Q, 'Research before you reply', ORDER_TEXT.researchFirst, 'The paragraph after the rules.');
-    add('order.govOnly', Q, 'Government sources: .gov only', ORDER_TEXT.govOnly, 'After "Research before you reply", in claude.ai prompts only (Open in claude.ai, Copy prompt), not Claude Code.');
-    add('order.skill', Q, 'Step: entry-assistant skill', ORDER_TEXT.skill, 'A "How to research" step after the class\'s own steps.');
-    add('order.calculator', Q, 'Step: duty calculator questions', ORDER_TEXT.calculator, 'A "How to research" step, when the duty calculator ran on a code.');
-    add('order.redFlags', Q, 'Step: red flags', ORDER_TEXT.redFlags, 'A "How to research" step.');
-    add('order.decide', Q, 'Step: decide', ORDER_TEXT.decide, 'The last "How to research" step.');
-    add('order.closing', Q, 'After the steps', ORDER_TEXT.closing, 'The line after "How to research".');
-    add('order.replyRules', Q, 'Reply rules', ORDER_TEXT.replyRules, 'The rules under "## Reply", before the rule listing the boxes to fill in.');
-    for (const [type, g] of Object.entries(WORK_ORDER_GUIDES)) {
-      add(`order.${type}.goal`, g.label, 'Goal', g.goal, `What a ${g.label} order is for, in the prompt's opening paragraph.`);
-      if (g.rules) add(`order.${type}.rules`, g.label, 'Rules', g.rules, `Rules for ${g.label} orders, after "How I work these".`);
-      add(`order.${type}.find`, g.label, 'What to research', g.find, `The first "How to research" steps for ${g.label} orders.`);
-      add(`order.${type}.found`, g.label, 'What we found', g.found, `The lines under "What we found" in the reply template for ${g.label} orders.`);
-      if (g.header) add(`order.${type}.header`, g.label, 'Reply header', g.header, `The lines at the top of the reply template for ${g.label} orders.`);
-    }
-    return out;
-  }
 
   function buildWorkOrderPrompt(d, s, forClaudeAi = false) {
     const g = guideText(d.type);
@@ -2911,23 +2840,13 @@
     return L.join('\n');
   }
 
-  /* ---------------------------------- the desk: every case tracked in the Google Sheet, research for Claude Code */
+  /* ---------------------------------- the desk: the case on screen, and its research in Claude Code */
 
-  // The dispute desk: each case you work is a row in the team's Google Sheet with a Google Doc of its answers and
-  // decisions, through the sheet's web app (its address comes in the setup block). With it set up:
-  // - the portal's own data (its GraphQL replies) shows what the case is, and its own actions (claim, resolve,
-  //   escalate…) keep the case's row up to date;
-  // - Claude's saved answers go into the case's doc;
-  // - "Research in Claude Code" puts the research request in the sheet's Research tab, Claude Code runs it, and its
-  //   answer comes back into this panel (and the case doc) by itself.
-  // In the portal's TEST MODE nothing is written to the sheet.
+  // The dispute desk: the portal's own data (its GraphQL replies) shows what the case on screen is, for the research
+  // prompts; "Research in Claude Code" starts your cloud routine with the whole prompt, and its answer comes back from
+  // the Claude Code session (claude.ai) into the dispute's Notes by itself.
   // Others that want the portal's replies as they come (Batch work's "Work as one"): fn(op, status, json, vars)
   const replyWatchers = new Set();
-  // Orders kept out of the Google Sheet: the identical copies done along with the one you work (a stack's
-  // parent). Only the parent gets a row, its notes and its decisions. Work order and dispute ids, for 30 minutes.
-  const sheetQuiet = new Map();
-  function quietSheet(ids, ms = 30 * 60000) { const until = Date.now() + ms; for (const id of ids) if (id) sheetQuiet.set(id, until); }
-  const sheetQuieted = id => (sheetQuiet.get(id) || 0) > Date.now();
   const desk = (() => {
     const POLL_MS = 30 * 1000;
     const onDashboard = location.host === DASHBOARD_HOST;
@@ -2944,48 +2863,10 @@
     const human = s => String(s || '').toLowerCase().replace(/_/g, ' ');
     const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 
-    // The portal's own actions (POST /api/graphql/brokerage/<Operation>) and what each means for the case.
-    // v = the request's variables when caught, n = the work order or dispute the portal sent back.
-    const ACTIONS = {
-      // A claim puts the case in the sheet by itself, with whoever claimed it
-      BrokerageWorkOrderClaim: { ev: 'claimed', status: 'In progress', hold: () => 'Just claimed in the broker portal.' },
-      BrokerageWorkOrderResume: { ev: 'resumed', status: 'In progress' },
-      // `resolution`: what the person decided, in their words, for the case doc's decisions
-      // Resolving or completing saves the case even if nobody claimed it with the script, so no resolution is lost
-      BrokerageWorkOrderResolve: { ev: 'resolved', status: 'Done',
-        hold: (v, n) => { const r = v.resolution || n?.resolution; const note = v.note || n?.resolutionNote; return `Resolved in the broker portal${r ? ` (${human(r)})` : ''}.${note ? ` ${note}` : ''}`; },
-        resolution: (v, n) => [human(v.resolution || n?.resolution), v.note || n?.resolutionNote].filter(Boolean).join(': ') || 'Resolved' },
-      BrokerageDutyDisputeComplete: { ev: 'completed', status: 'Done', hold: () => 'Completed in the broker portal.',
-        resolution: (v, n) => [n?.outcome ? `Dispute ${human(n.outcome)}` : 'Dispute completed', n?.review?.summary].filter(Boolean).join(': ') },
-      BrokerageWorkOrderEscalate: { ev: 'escalated', hold: (v, n) => `Escalated to ${human(v.target || n?.escalatedTo) || 'review'} in the broker portal: ${v.note || n?.escalationNote || ''}` },
-      BrokerageWorkOrderWait: { ev: 'marked waiting', hold: v => `Marked waiting in the broker portal${v.note ? `: ${v.note}` : '.'}` },
-      BrokerageWorkOrderRelease: { ev: 'released', status: 'Unclaimed', hold: () => 'Released back to the queue in the broker portal.' },
-      BrokerageWorkOrderUnassign: { ev: 'unassigned' },
-      BrokerageWorkOrderAssign: { ev: 'assigned' },
-      BrokerageWorkOrderNote: { ev: 'note added' },
-      // AD/CVD review, "out of scope": re-quotes the manifest line without the AD/CVD check so it files
-      ManifestLineAdcvdRequote: { ev: 're-quoted as out of scope', hold: () => 'Out of scope: re-quoted in the broker portal without the AD/CVD check, so it files.' },
-      BrokerageDutyDisputeClaimsDecide: { ev: 'claims decided' },
-      BrokerageDutyDisputeClaimsCorrect: { ev: 'claims corrected' },
-      ConsignmentItemHsCodeCorrect: { ev: 'HS code corrected' },
-      ConsignmentItemUpdate: { ev: 'item updated' },
-      ConsignmentPartyUpdate: { ev: 'party updated' },
-      EntrySubmit: { ev: 'entry submitted' },
-      EntryResend: { ev: 'entry resent' },
-      EntryRefile: { ev: 'entry refiled' },
-      EntryCancelSummary: { ev: 'entry summary cancelled' },
-      ConsignmentRetryFiling: { ev: 'filing retried' },
-      ConsolidationRetryFiling: { ev: 'consolidation filing retried' },
-    };
-
-    const sheetsOn = () => onDashboard && !!cfg().sheetsUrl && !!cfg().sheetsSecret;
-    // Research in Claude Code needs the sheet (the request goes in its Research tab) and the cloud routine
-    const researchOn = () => sheetsOn() && !!cfg().routineId && !!cfg().routineToken;
+    // Research in Claude Code needs your cloud routine
+    const researchOn = () => onDashboard && !!cfg().routineId && !!cfg().routineToken;
     // What "Research in Claude Code" still needs, in words (empty when it's ready)
-    const researchMissing = () => [
-      !sheetsOn() && 'the Google Sheet (its web app address and secret)',
-      !cfg().routineId && 'the routine id', !cfg().routineToken && 'the routine API token',
-    ].filter(Boolean);
+    const researchMissing = () => [!cfg().routineId && 'the routine id', !cfg().routineToken && 'the routine API token'].filter(Boolean);
     // The portal's mode switch: cookie (and localStorage) "broker-portal-mode" = "test" | "live"
     function portalMode() {
       const c = (document.cookie.match(/(?:^|;\s*)broker-portal-mode=([^;]*)/) || [])[1];
@@ -2994,7 +2875,6 @@
       return decodeURIComponent(c || l || 'live').replace(/"/g, '');
     }
     const testMode = () => portalMode() === 'test';
-    const dryRun = () => testMode();   // nothing is written to the sheet in test mode
 
     const D = { ent: null, state: 'idle', msg: '', research: null, page: null, me: GM_getValue('desk:me', '') };
     const listeners = new Set();
@@ -3006,22 +2886,6 @@
     const varsByOp = {};
     const opOf = url => (String(url || '').match(/\/api\/graphql\/[^/?#]+\/(\w+)/) || [])[1] || '';
     let captureSeq = 0;   // goes up with every reply kept, so what's worked out from them knows when to redo it
-    // Portal actions are recorded one after another, so hundreds at once (bulk and batch work) queue up instead of
-    // all waiting on the sheet together
-    let actionChain = Promise.resolve();
-    const recordAction = (op, v, data) => {
-      actionChain = actionChain.then(() => handleAction(op, v, data)).catch(e => { D.state = 'error'; D.msg = e.message; changed(); });
-    };
-    // A reply about identical copies only (quietSheet): what it names, else what was sent
-    function aboutCopiesOnly(v, data) {
-      const ids = [];
-      const d = data && Object.values(data)[0];
-      if (d && !Array.isArray(d) && typeof d.id === 'string') ids.push(d.id);
-      for (const o of walk(data)) if (isWorkOrder(o)) ids.push(o.id);
-      if (!ids.length) ids.push(...(Array.isArray(v?.ids) ? v.ids : []), v?.input?.id, v?.id);
-      const named = ids.filter(Boolean);
-      return named.length > 0 && named.every(sheetQuieted);
-    }
     function onData(op, status, json) {
       captured.push({ op, at: Date.now(), json });
       captureSeq++;
@@ -3031,25 +2895,10 @@
       if (captured.length > 60) captured.shift();
       const sent = varsByOp[op] && Date.now() - varsByOp[op].at < 15000 ? varsByOp[op].vars : null;
       for (const fn of replyWatchers) { try { fn(op, status, json, sent); } catch (e) { console.warn('[Tools]', e); } }
-      if (!sheetsOn() || status >= 300 || !json?.data || json.errors?.length) return;
-      if (ACTIONS[op]) {
-        const v = varsByOp[op] && Date.now() - varsByOp[op].at < 15000 ? varsByOp[op].vars : {};
-        if (aboutCopiesOnly(v, json.data)) return;
-        recordAction(op, v, json.data);
-        return;
-      }
-      // Some decisions (the AD/CVD review's in scope / out of scope) resolve the work order through their own
-      // action. Whatever the action, a work order of yours the portal shows as resolved in the last few minutes is
-      // handled as resolved, once. Someone else's (seen in Analytics or the queue) is theirs to record, not yours.
-      for (const o of walk(json.data)) {
-        if (!isWorkOrder(o) || !o.resolvedAt || Date.now() - Date.parse(o.resolvedAt) > 3 * 60 * 1000) continue;
-        if (!D.me || o.assigneeId !== D.me) continue;
-        if (sheetQuieted(o.id) || sheetQuieted(subjectId(o))) continue;   // a stack's copy
-        const k = `desk:resolved:${o.id}`;
-        if (GM_getValue(k, 0)) continue;
-        GM_setValue(k, Date.now());
-        console.info(`[Dispute Desk] ${op} resolved work order ${o.id}`);
-        recordAction('BrokerageWorkOrderResolve', {}, { workOrder: o });
+      // Who you are in the portal (work orders' assigneeId), from a claim you make
+      if (op === 'BrokerageWorkOrderClaim' && status < 300 && json?.data && !json.errors?.length) {
+        const mine = [...walk(json.data)].find(o => isWorkOrder(o) && o.assigneeId);
+        if (mine && mine.assigneeId !== D.me) { D.me = mine.assigneeId; GM_setValue('desk:me', D.me); }
       }
     }
     if (onDashboard) {
@@ -3245,111 +3094,25 @@
       return { ...ent, kind, name, summary, facts: F, tracking, hasData: !!(wo || dd || cm || page) };
     }
 
-    const stamp = () => new Date().toLocaleString('sv-SE', { hour12: false }).slice(0, 16);
     // The person signed in to the portal, by name
     const portalName = () => { try { return onDashboard ? portal.me().then(s => s.name || '').catch(() => '') : Promise.resolve(''); } catch { return Promise.resolve(''); } };
-    function describe(op, v, ctx, n) {
-      const extra = op === 'BrokerageWorkOrderNote' ? (v.note ? `: ${v.note}` : '')
-        : op === 'ConsignmentItemHsCodeCorrect' ? ` to ${v.hsCode || '?'}${v.reason ? ` (${v.reason})` : ''}`
-        : op === 'BrokerageWorkOrderResolve' ? (() => { const r = v.resolution || n?.resolution; const note = v.note || n?.resolutionNote; return `${r ? ` as ${human(r)}` : ''}${note ? `: ${note}` : ''}`; })()
-        : op === 'BrokerageWorkOrderEscalate' ? ` to ${human(v.target || n?.escalatedTo) || '?'}: ${v.note || n?.escalationNote || ''}`
-        : /Wait|Resume/.test(op) ? (v.note ? `: ${v.note}` : '')
-        : /Claims(Decide|Correct)/.test(op) && Object.keys(v).length ? `: ${JSON.stringify(v.input || v).slice(0, 400)}`
-        : '';
-      return `${cap(ACTIONS[op].ev)} ${midSentence(ctx.kind)} ${ctx.id}${extra}`;
-    }
-    // The portal's own Resolve button sends its request through a fetch the script can't see, so the note
-    // typed there can be missing from what was captured: read the resolved work order back from the portal
-    // and save its resolution and note
-    async function resolvedWorkOrder(ent, ctx) {
-      await sleep(2500);
-      for (const q of [ent.wo.id, ...ctx.tracking.slice(0, 2)]) {
-        const wo = (await portal.search(q, 25).catch(() => [])).find(o => o.id === ent.wo.id);
-        if (wo) return wo;
-      }
-      return null;
-    }
-    /* ---- the team's Google Sheet (one row per case) and a Google Doc per case for its answers
-       and decisions, through the sheet's Apps Script web app (harness/google/OctoberDisputes.gs) */
-    // ctx: the case (null for the calls about the whole sheet, like the prompts)
-    // When the sheet is busy (a research run, answers being written to case docs), a call can wait its turn: up to 75
-    // seconds, and the calls that are safe to send twice (reads, and writes that set rather than add) are tried once more
-    const SAFE_AGAIN = ['ping', 'prompts', 'comments', 'researchStatus', 'find', 'claim', 'release', 'status', 'links', 'session'];
-    const sheetBusy = e => /took too long|Lock timeout|couldn't reach script|answered 5\d\d/i.test(e?.message || '');
-    async function sheetsCall(action, ctx, extra = {}) {
-      try { return await sheetsCallOnce(action, ctx, extra); } catch (e) {
-        if (!SAFE_AGAIN.includes(action) || !sheetBusy(e)) throw e;
-        await sleep(3000);
-        return sheetsCallOnce(action, ctx, extra);
-      }
-    }
-    async function sheetsCallOnce(action, ctx, extra) {
-      let r;
-      try {
-        r = await gmRequest({
-          method: 'POST', url: cfg().sheetsUrl, timeout: 75000, headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          data: JSON.stringify({ secret: cfg().sheetsSecret, action, ...(ctx ? { case: { id: ctx.id, name: ctx.name, type: ctx.kind, dashboard: ctx.url } } : {}), ...extra }),
-        });
-      } catch (e) { throw new Error(`Google Sheet: ${e.message} (it's busy; try again in a minute)`); }
-      let j = null;
-      try { j = JSON.parse(r.responseText); } catch { /* not JSON */ }
-      // Comments, prompts and research came with the sheet's 2026-10-30 script: an older one doesn't know them
-      // (and asks for a case for the calls that have none)
-      if (!j?.ok && (/^Unknown action/.test(j?.error || '') || (!ctx && j?.error === 'No case id.'))) throw new Error("Google Sheet: the sheet's script is older than this. Karsen needs to update it (OctoberDisputes.gs, then Deploy > Manage deployments > New version).");
-      if (!j?.ok) throw new Error(`Google Sheet: ${j?.error || `the web app answered ${r.status}`}`);
-      // Only the case on screen: one action can write several cases (a work order and its dispute), and the last
-      // reply used to take the card's slot, so the card said "not in the Google Sheet" right after saving to it
-      if ((j.doc || j.row) && ctx && ctx.id === D.ent?.id) { D.sheetCase = { id: ctx.id, doc: j.doc || '', sheet: j.sheet, links: j.links || {} }; D.orphan = null; changed(); }
-      return j;
-    }
-    // A portal action, for the sheet: claim and release set who's on it; wait, escalate and resume set Status;
-    // resolving or completing (and decisions on the way, like an HS code correction) go in the doc as decisions
-    async function sheetsAction(op, a, vars, ctx, n, ent) {
-      const who = await portalName();
-      const note = a.hold ? a.hold(vars, n) : '';
-      switch (op) {
-        case 'BrokerageWorkOrderClaim': case 'BrokerageWorkOrderAssign': return sheetsCall('claim', ctx, { who });
-        case 'BrokerageWorkOrderRelease': case 'BrokerageWorkOrderUnassign': return sheetsCall('release', ctx);
-        case 'BrokerageWorkOrderWait': return sheetsCall('status', ctx, { status: 'Waiting', note });
-        case 'BrokerageWorkOrderEscalate': return sheetsCall('status', ctx, { status: 'Escalated', note });
-        case 'BrokerageWorkOrderResume': return sheetsCall('status', ctx, { status: 'In progress', note: 'Resumed in the broker portal.' });
-        case 'BrokerageWorkOrderResolve': case 'BrokerageDutyDisputeComplete': {
-          let text = a.resolution ? a.resolution(vars, n) : '';
-          // The portal's own Resolve button can hide the note from the script: read it back from the portal
-          if (op === 'BrokerageWorkOrderResolve' && ent.wo?.id && !(vars.note || n?.resolutionNote)) {
-            const wo = await resolvedWorkOrder(ent, ctx);
-            if (wo?.resolution || wo?.resolutionNote) text = [human(wo.resolution), wo.resolutionNote].filter(Boolean).join(': ');
-          }
-          return sheetsCall('decision', ctx, { who, status: 'Done', text: text || cap(a.ev) });
-        }
-        case 'BrokerageDutyDisputeClaimsDecide': case 'BrokerageDutyDisputeClaimsCorrect':
-        case 'ConsignmentItemHsCodeCorrect': case 'ManifestLineAdcvdRequote':
-          return sheetsCall('decision', ctx, { who, text: describe(op, vars, ctx, n) });
-      }
-      return null;
-    }
-    // A case with research in the sheet's Research tab but no row in Cases (the row was deleted): the card offers to add
-    // it back, with Claude Code's answers in a new case doc
-    async function caseResearch(ent, noRow) {
-      const { requests = [] } = await sheetsCall('researchStatus', caseContext(ent)).catch(() => ({}));
-      if (D.ent !== ent || !requests.length) return;
-      noteSessions(ent, requests);
-      if (noRow) D.orphan = { id: ent.id, requests, busy: false };
-      changed();
-    }
-    // The newest Claude Code session of the case's research, for the card's chat link (kept after the answer is in)
-    function noteSessions(ent, requests) {
-      const s = requests.map(q => q.session).filter(Boolean);
-      if (s.length) D.sessions = { id: ent.id, latest: s[s.length - 1] };
+
+    /* ---- the case's Claude Code research, kept on this computer: one record per request,
+       { id, at, what, kind, lines, label, session, status: 'Researching' | 'Done' | 'Failed', answer, why } */
+    const REQUESTS_PREFIX = 'desk:requests:';
+    const requestsOf = id => (id ? GM_getValue(REQUESTS_PREFIX + id, []) : []);
+    function saveRequest(id, q) {
+      const list = requestsOf(id).filter(x => x.id !== q.id);
+      list.push(q);
+      GM_setValue(REQUESTS_PREFIX + id, list.slice(-20));
     }
     // The case's chats: its Claude Code research session, and the claude.ai chat Open in claude.ai started for it on
-    // this computer (else the AI chat link on its row, whichever kind it is)
+    // this computer
     function chatUrls(ent = D.ent) {
       if (!ent) return { code: '', ai: '' };
-      const row = (D.sheetCase?.id === ent.id && D.sheetCase.links?.chat) || '';
-      const code = D.research?.session || GM_getValue(`desk:research:${ent.id}`, null)?.session
-        || (D.sessions?.id === ent.id && D.sessions.latest) || (/claude\.ai\/code\//.test(row) && row) || '';
-      const ai = GM_getValue(CHAT_URL_PREFIX + ent.id, '') || GM_getValue(CHAT_URL_PREFIX + `wo_${ent.id}`, '') || (/claude\.ai\/chat\//.test(row) && row) || '';
+      const sessions = requestsOf(ent.id).map(q => q.session).filter(Boolean);
+      const code = D.research?.session || GM_getValue(`desk:research:${ent.id}`, null)?.session || sessions[sessions.length - 1] || '';
+      const ai = GM_getValue(CHAT_URL_PREFIX + ent.id, '') || GM_getValue(CHAT_URL_PREFIX + `wo_${ent.id}`, '') || '';
       return { code, ai };
     }
     function chatLinks(ent) {
@@ -3358,73 +3121,8 @@
       return [code && a(code, 'Claude Code chat', 'The Claude Code session that researched this case'),
         ai && a(ai, 'claude.ai chat', 'The claude.ai chat this case was researched in')].filter(Boolean);
     }
-    // Any dispute's past research in the sheet (not only the one on screen), to fill in its Notes: its row's links
-    // (Front, Slack, AI chat), case doc and sheet, and its Claude Code requests with their answers and sessions.
-    // Both calls only read.
-    async function caseHistory(id) {
-      if (!sheetsOn()) return { links: {}, doc: '', sheet: '', requests: [], error: '' };
-      const ctx = { id, name: '', kind: 'Duty dispute', url: `${location.origin}/duty-disputes/${id}` };
-      const quiet = e => (/not found|no such case|no case/i.test(e.message) ? {} : { error: e.message });
-      const [f, r] = await Promise.all([sheetsCall('find', ctx).catch(quiet), sheetsCall('researchStatus', ctx).catch(quiet)]);
-      return { links: f?.links || {}, doc: f?.doc || '', sheet: f?.sheet || '', requests: r?.requests || [], error: f?.error || r?.error || '' };
-    }
-    async function addToSheet() {
-      const ent = D.ent;
-      const o = D.orphan;
-      if (!ent || o?.id !== ent.id || o.busy) return;
-      if (dryRun()) { D.msg = "The portal is in test mode, so nothing is written to the team's sheet."; changed(); return; }
-      o.busy = true;
-      D.msg = 'Adding it to the Google Sheet…';
-      changed();
-      try {
-        const ctx = caseContext(ent);
-        const who = await portalName();
-        // Yours: back with your name on it; anyone else's or nobody's: just the row
-        const mine = !!D.me && dataFor(ent).wo?.assigneeId === D.me;
-        await sheetsCall(mine ? 'claim' : 'links', ctx, mine ? { who } : { create: true });
-        const done = o.requests.filter(q => q.status === 'Done' && q.answer);
-        for (const q of done) {
-          await sheetsCall('answer', ctx, { text: q.answer, sentence: finalSentence(q.answer), who: 'Claude Code', kind: `Claude Code answer · ${q.id} (asked ${q.asked})` });
-        }
-        D.orphan = null;
-        D.state = 'tracked';
-        D.msg = `Added to the Google Sheet${done.length ? `, with Claude Code's ${done.length === 1 ? 'answer' : `${done.length} answers`} in its case doc` : ''}.`;
-      } catch (e) {
-        o.busy = false;
-        D.state = 'error';
-        D.msg = e.message;
-      }
-      changed();
-    }
-    async function handleAction(op, vars, data) {
-      const a = ACTIONS[op];
-      const ents = [];
-      for (const o of walk(data)) {
-        if (isWorkOrder(o)) { const e = entityFromWorkOrder(o); if (e && !ents.some(x => x.id === e.id)) ents.push(e); }
-        // A dispute itself (duty_dispute_…), not one of its lines (duty_dispute_item_…), which also come back in replies
-        else if (typeof o?.id === 'string' && /^duty_dispute_(?!item_)/.test(o.id) && 'outcome' in o && !ents.some(x => x.id === o.id)) ents.push({ type: 'DUTY_DISPUTE', id: o.id, url: `${location.origin}/duty-disputes/${o.id}`, dd: o });
-      }
-      const line = data?.manifestLineRecalculate?.id || vars?.manifestLineId;   // an AD/CVD re-quote names only its manifest line
-      if (op === 'ManifestLineAdcvdRequote' && line && !ents.length) ents.push({ type: 'ADCVD_REVIEW', id: line, url: `${location.origin}/entry-writer-queue/ADCVD_REVIEW/${line}` });
-      if (!ents.length) { const e = currentEntity(); if (e) ents.push(e); }
-      for (const ent of ents.filter(e => !sheetQuieted(e.id) && !(e.wo && sheetQuieted(e.wo.id))).slice(0, 20)) {   // a stack's copies stay out
-        if (op === 'BrokerageWorkOrderAssign' && ent.wo && D.me && ent.wo.assigneeId !== D.me) continue;   // assigned to someone else
-        const ctx = caseContext(ent);
-        const n = ent.wo || ent.dd || null;
-        if (a.status === 'Done' && ent.wo?.id) GM_setValue(`desk:resolved:${ent.wo.id}`, Date.now());   // handled once
-        if (!sheetsOn()) continue;
-        const shown = D.ent?.id === ent.id;
-        if (dryRun()) { if (shown) D.msg = `${cap(a.ev)} (test mode: not written to the sheet)`; continue; }
-        await sheetsAction(op, a, vars, ctx, n, ent)
-          .then(j => { if (shown && j) D.msg = `${cap(a.ev)} · saved to the Google Sheet`; })
-          .catch(e => { if (shown) { D.state = 'error'; D.msg = e.message; } console.warn('[Dispute Desk]', e); });
-      }
-      if (op === 'BrokerageWorkOrderClaim') {
-        const mine = [...walk(data)].find(o => isWorkOrder(o) && o.assigneeId);
-        if (mine) { D.me = mine.assigneeId; GM_setValue('desk:me', D.me); }
-      }
-      changed();
-    }
+    // Any dispute's Claude Code research on this computer (not only the one on screen), to fill in its Notes
+    const caseHistory = id => ({ requests: requestsOf(id) });
 
     /* ---- following the page */
     async function onRoute() {
@@ -3432,12 +3130,7 @@
       Object.assign(D, { ent, state: ent ? 'looking' : 'idle', msg: '', research: null });
       changed();
       if (!ent) return;
-      if (!sheetsOn()) { D.state = 'off'; changed(); return; }
-      // Is this case in the sheet already (for the card's sheet and doc links)
       await sleep(3000);
-      if (D.ent !== ent) return;
-      const j = await sheetsCall('find', caseContext(ent)).catch(e => { console.warn('[Dispute Desk] sheet', e); return null; });
-      if (j && D.ent === ent) caseResearch(ent, !j.doc);   // its Claude Code sessions (and, with no row, whether it was researched)
       if (D.ent === ent) pollAnswers(true);   // an answer that came in while you were away
     }
 
@@ -3459,37 +3152,18 @@
       const next = { id: ent.id, items, claims };
       if (JSON.stringify(next) !== JSON.stringify(D.page)) D.page = next;
     }
-    // A Claude answer saved in the panel: its one sentence goes in the row's Answer cell, the whole answer in the case doc
-    function onAnswer(text, lines, summary, author, own = false) {
-      if (sheetsOn() && D.ent && !dryRun()) {
-        const ctx = caseContext(D.ent);
-        portalName().then(name => sheetsCall('answer', ctx, {
-          text, sentence: finalSentence(text) || summary || '', who: author || name,
-          kind: own ? 'Answer we found' : `Claude's answer${lines.length ? ` · line${lines.length > 1 ? 's' : ''} ${lines.join(', ')}` : ''}`,
-        })).then(() => { D.msg = 'Answer saved to the Google Sheet and the case doc.'; changed(); })
-          .catch(e => { D.msg = e.message; changed(); });
-      }
-    }
-
-    /* ---- research for Claude Code: the request goes in the sheet's Research tab; the answer comes back in the case doc */
-    // The case's research so far, anyone's, from the sheet's Research tab (failed ones don't count): in words, or ''
-    async function priorResearch(ctx) {
-      // A request still "Waiting" never started: with no session (its call timed out, say), or 20 minutes on with one
-      // that never picked it up (a routine without the worker repo, say). It doesn't count, and is marked failed.
-      // Quick patent checks aren't research: they never stop the full research from starting
-      const all = ((await sheetsCall('researchStatus', ctx).catch(() => null))?.requests || []).filter(q => !PATENT_KIND_RE.test(q.kind || ''));
-      const stale = q => q.status === 'Waiting' && (!q.session || Date.now() - (Date.parse(String(q.asked).replace(' ', 'T')) || Date.now()) > 20 * 60000);
-      for (const q of all.filter(x => stale(x) && x.session)) {
-        sheetsCall('fail', null, { requestId: q.id, reason: "Its cloud session never picked it up (the routine may be missing the dispute-desk-cloud repo). Asked again." }).catch(e => console.warn('[Dispute Desk] sheet', e));
-      }
-      // One still "Researching" after 3 hours stopped partway (no session takes that long): it doesn't count either
-      const dead = q => q.status === 'Researching' && Date.now() - (Date.parse(String(q.asked).replace(' ', 'T')) || Date.now()) > 3 * 3600000;
-      const requests = all.filter(q => q.status !== 'Failed' && !stale(q) && !dead(q));
+    /* ---- research for Claude Code: your cloud routine is started with the whole prompt, and the answer comes back
+       from its session (claude.ai's own Claude Code API, with your claude.ai sign-in) into the dispute's Notes */
+    // The case's research so far on this computer (failed ones and quick patent checks don't count): in words, or ''
+    function priorResearch(ent) {
+      const all = requestsOf(ent.id).filter(q => !PATENT_KIND_RE.test(q.kind || '') && q.status !== 'Failed');
+      // One still "Researching" after 3 hours stopped partway (no session takes that long): it doesn't count
+      const requests = all.filter(q => !(q.status === 'Researching' && Date.now() - q.at > 3 * 3600000));
       if (!requests.length) return '';
-      const running = requests.filter(q => q.status === 'Waiting' || q.status === 'Researching');
+      const running = requests.filter(q => q.status === 'Researching');
       const last = requests[requests.length - 1];
-      return running.length ? `Research on this case is already running (asked ${running[running.length - 1].asked || 'earlier'}).`
-        : `This case was already researched${requests.length > 1 ? ` ${requests.length} times` : ''} (last asked ${last.asked || 'earlier'}; ${String(last.status).toLowerCase()}). Its answer is in the case doc.`;
+      return running.length ? `Research on this case is already running (started ${shortDate(running[running.length - 1].at)}).`
+        : `This case was already researched${requests.length > 1 ? ` ${requests.length} times` : ''} (last ${shortDate(last.at)}; ${String(last.status).toLowerCase()}). Its answer is in the dispute's Notes.`;
     }
     // `ifDone`: what to do when the case was already researched (or still is): 'ask' (a person pressed the button),
     // 'skip' (a bulk run), or 'go'
@@ -3497,85 +3171,46 @@
     async function queueResearch({ prompt, docs, lines, label, openTab = true, ifDone = 'ask', task = 'research' }) {
       if (!D.ent) throw new Error('Open a dispute or a work order first.');
       if (!researchOn()) throw new Error(`Research in Claude Code still needs ${researchMissing().join(', ')}. Add it under Manage account > Tools.`);
-      const ctx = caseContext(D.ent);
+      const ent = D.ent;
       const what = task === 'patent' ? 'quick patent check' : lines.length ? `line${lines.length > 1 ? 's' : ''} ${lines.join(', ')}` : label;
-      const before = ifDone === 'go' ? '' : await priorResearch(ctx);
+      const before = ifDone === 'go' ? '' : priorResearch(ent);
       if (before && (ifDone === 'skip' || !confirm(`${before}\n\nResearch it again anyway? That starts another Claude Code session.`))) return { skipped: true, why: before };
-      return queueSheetResearch(ctx, { prompt, docs, lines, label, openTab, what, task });
+      const id = `cc_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      const kind = task === 'patent' ? PATENT_KIND : '';
+      const f = await fireResearch({ openTab, text: researchText(id, caseContext(ent), { prompt, docs, label: `${label}${testMode() ? ' [test mode]' : ''}` }) });
+      const q = { id, at: Date.now(), what, kind, lines, label, session: f.session || '', status: f.session ? 'Researching' : 'Failed', why: f.session ? '' : f.fireError || 'no reason given' };
+      saveRequest(ent.id, q);
+      if (f.session) GM_setValue(CC_WANT_PREFIX + ccSessionId(f.session), { at: q.at });
+      if (task === 'patent') {
+        // Kept apart from research, so the case still counts as not researched
+        if (f.session) GM_setValue(`desk:patent:${ent.id}`, { at: q.at, what, requestId: id, ...f });
+      } else {
+        if (f.session) noteResearched(ent.id, 'Claude Code');
+        const research = { at: q.at, what, requestId: id, ...f };
+        GM_setValue(`desk:research:${ent.id}`, research);
+        if (D.ent === ent) { D.research = research; changed(); }
+      }
+      return { requestId: id, session: f.session, fireError: f.fireError, limited: f.limited, retryAfter: f.retryAfter, refused: f.refused };
     }
 
     // Who's signed in to the portal, for the case chat's names
-    // and their portal user id (work orders' assigneeId), so only their own resolved work orders are recorded
+    // and their portal user id (work orders' assigneeId)
     setTimeout(() => {
       portalName().then(n => { D.myName = n; changed(); });
       try { if (onDashboard) portal.me().then(s => { if (s.id && s.id !== D.me) { D.me = s.id; GM_setValue('desk:me', s.id); } }).catch(() => {}); } catch { /* not on the portal */ }
     }, 0);   // after the portal helpers exist
 
-    // The request goes in the sheet's Research tab, and the cloud session is told how to read it and
-    // send its answer back, with that one request's own token (never the sheet's secret)
-    // A Google Sheets cell holds 50,000 characters. Since the sheet script of 2026-11-02.2 a longer prompt is split
-    // across its hidden "Prompt parts" tab and put back together for the session, so it goes whole (up to 600,000).
-    // An older sheet script refuses it: then the prompt has its longest reference text shortened (Chapter 99 heading
-    // wording, product descriptions from the merchant's site, long questionnaire answers and notes), never the
-    // instructions or the reply template, and is sent again. Past that, it says so.
-    const SHEET_PROMPT_MAX = 48500;
-    const SHEET_PROMPT_LONG_MAX = 600000;
-    function fitForSheet(prompt) {
-      if (prompt.length <= SHEET_PROMPT_MAX) return prompt;
-      const clip = (l, n) => (l.length > n ? `${l.slice(0, n)}… (cut to fit the sheet)` : l);
-      const steps = [
-        l => (/^- 99\d\d\.\d\d\.\d\d: /.test(l) ? clip(l, 180) : l),          // Chapter 99 heading wording
-        l => (/^ {2}Description: /.test(l) ? clip(l, 240) : l),                    // the merchant's product descriptions
-        l => (/^ {4,6}(A|Q): |^ {2}- .*: (?!<)/.test(l) ? clip(l, 300) : l),     // questionnaire answers, calculator notes
-        l => (/^- (Where they split|What decides it|CBP rulings)|^ {2}- [A-Z]\w{2,}\d/.test(l) ? clip(l, 220) : l),
-      ];
-      let out = prompt;
-      for (const step of steps) {
-        out = out.split('\n').map(step).join('\n');
-        if (out.length <= SHEET_PROMPT_MAX) return out;
-      }
-      throw new Error(`This research prompt is ${out.length.toLocaleString()} characters even shortened, more than one Google Sheet cell holds (49,000), and the team sheet's script is an older one that can't split it. Ask Karsen to deploy the new version of the sheet script (Deploy > Manage deployments > New version), or untick some lines and research them in two goes.`);
-    }
-    async function queueSheetResearch(ctx, { prompt, docs, lines, label, openTab, what, task = 'research' }) {
-      const ent = D.ent;
-      if (prompt.length > SHEET_PROMPT_LONG_MAX) throw new Error(`This research prompt is ${prompt.length.toLocaleString()} characters, more than the sheet takes (${SHEET_PROMPT_LONG_MAX.toLocaleString()}). Untick some lines and research them in two goes.`);
-      const who = GM_getValue(AUTHOR_KEY, '') || (await portalName()) || '';
-      const ask = p => sheetsCall('research', ctx, { request: {
-        prompt: p, lines, what, who, label: `${label}${testMode() ? ' [test mode]' : ''}`,
-        docs: docs.map(x => ({ name: x.name, url: /^https?:/.test(x.url || '') ? x.url : '' })),
-      } });
-      // Whole first; an older sheet script that refuses a prompt longer than one cell gets it shortened
-      const r = await ask(prompt).catch(e => {
-        if (prompt.length > SHEET_PROMPT_MAX && /longer than a sheet cell/i.test(e.message || '')) return ask(fitForSheet(prompt));
-        throw e;
-      });
-      const research = { at: Date.now(), what, requestId: r.requestId };
-      const f = await fireResearch({ openTab, text: sheetResearchText(r.requestId, r.token) });
-      if (task === 'patent') {
-        // Kept apart from research, so the case still counts as not researched
-        if (f.session) await sheetsCall('session', ctx, { requestId: r.requestId, session: f.session }).catch(e => console.warn('[Dispute Desk] sheet', e));
-        else await sheetsCall('fail', null, { requestId: r.requestId, reason: `The cloud session didn't start: ${f.fireError || 'no reason given'}.` }).catch(e => console.warn('[Dispute Desk] sheet', e));
-        if (f.session) GM_setValue(`desk:patent:${ent.id}`, { ...research, ...f });
-        return { requestId: r.requestId, session: f.session, fireError: f.fireError, limited: f.limited, retryAfter: f.retryAfter, refused: f.refused };
-      }
-      if (f.session) noteResearched(ent?.id, 'Claude Code');
-      if (f.session) await sheetsCall('session', ctx, { requestId: r.requestId, session: f.session }).catch(e => console.warn('[Dispute Desk] sheet', e));
-      // No session means nobody will answer it: the request is marked failed, not left waiting
-      else await sheetsCall('fail', null, { requestId: r.requestId, reason: `The cloud session didn't start: ${f.fireError || 'no reason given'}.` }).catch(e => console.warn('[Dispute Desk] sheet', e));
-      Object.assign(research, f);
-      GM_setValue(`desk:research:${ent.id}`, research);
-      if (D.ent === ent) { D.research = research; changed(); }
-      return { requestId: r.requestId, session: f.session, fireError: f.fireError, limited: f.limited, retryAfter: f.retryAfter, refused: f.refused };
-    }
-    // What the cloud session is told (its worker, dispute-desk-cloud's worker.py, takes Google Sheet requests too):
-    // the request id, that request's own token and the sheet's web app address
-    const sheetResearchText = (id, token) => [
-      `Research request (Google Sheet): ${id}`,
-      `Before anything else run: python3 worker.py sheet ${id} ${token} ${cfg().sheetsUrl}`,
-      `Then work it exactly as CLAUDE.md says for any request, with ${id} in place of the task id.`,
+    // What the cloud session is told: the request itself, whole, and that its last message is the answer (which is
+    // read back from the session). The documents go as links.
+    const researchText = (id, ctx, { prompt, docs, label }) => [
+      `Research request: ${id} (${label}) · ${ctx.kind} ${ctx.id} · ${ctx.url}`,
+      'This request comes whole in this message: there is no Google Sheet, so don\'t run `worker.py sheet` or try to send the answer anywhere.',
+      `Work it exactly as CLAUDE.md says for any request, with ${id} in place of the task id. Your last message must be the complete answer in the reply format the prompt asks for (nothing after it): it is read from this session and put in the dispute's Notes.`,
+      ...(docs.length ? ['', 'The order\'s documents:', ...docs.map(x => `- ${x.name}${/^https?:/.test(x.url || '') ? `: ${x.url}` : ' (not linked)'}`)] : []),
+      '', '---', '', prompt,
     ].join('\n');
 
-    // Starts the cloud research session with `text` (the request: how to read it from the sheet).
+    // Starts the cloud research session with `text` (the whole request).
     // With several routines, the one with the most room this hour; one that refuses (over its limit) waits the time
     // it gives, and the next is tried
     async function fireResearch({ openTab = true, text = '' } = {}) {
@@ -3618,193 +3253,87 @@
       } catch (e) { return { fireError: e.message }; }
     }
 
-    // Claude Code's answers come back in the sheet's Research tab; each is handed to the panel once
+    // Claude Code's answers come back from its sessions; each is handed to the panel (and Notes) once
     let lastPoll = 0;
     let importer = null;
-    const IMPORTED = 'desk:imported';
-    // While a request for this case is out, its Research rows are read every 30 seconds; each answer
-    // is handed to the panel once (the sheet's script has already put it in the case doc)
+    // A session's outcome: { text } when it answered, { failed } when it ended in an error, { signin } when claude.ai
+    // wouldn't say (signed out), or {} while it's still at work. A claude.ai tab on the session may have read it already.
+    async function sessionOutcome(sessionUrl) {
+      const sid = ccSessionId(sessionUrl);
+      if (!sid) return { failed: 'no session to read' };
+      const relayed = GM_getValue(CC_RESULT_PREFIX + sid, null);
+      if (relayed) return relayed;
+      let r;
+      try {
+        r = await gmRequest({ method: 'GET', url: ccEventsUrl(sid), timeout: 30000, headers: CC_HEADERS, anonymous: false });   // with your claude.ai sign-in
+      } catch (e) { return { error: e.message }; }
+      if (r.status === 401 || r.status === 403) return { signin: true };
+      if (r.status < 200 || r.status >= 300) return { error: `claude.ai answered ${r.status}` };
+      try { return ccOutcome(JSON.parse(r.responseText)); } catch { return { error: "claude.ai's answer wasn't readable" }; }
+    }
+    // While research for this case is out, its sessions are read every 30 seconds
     async function pollAnswers(force) {
       const ent = D.ent;
-      const out = ent && (D.research || GM_getValue(`desk:research:${ent.id}`, null));
-      if (!sheetsOn() || !out || !importer || (!force && Date.now() - lastPoll < POLL_MS)) return;
+      if (!ent || !importer || (!force && Date.now() - lastPoll < POLL_MS)) return;
+      const out = requestsOf(ent.id).filter(q => q.status === 'Researching' && q.session);
+      if (!out.length) {
+        if (D.research || GM_getValue(`desk:research:${ent.id}`, null)) { D.research = null; GM_deleteValue(`desk:research:${ent.id}`); changed(); }
+        return;
+      }
       lastPoll = Date.now();
-      try {
-        const { requests = [] } = await sheetsCall('researchStatus', caseContext(ent));
+      let news = false;
+      for (const q of out) {
+        const o = await sessionOutcome(q.session);
         if (D.ent !== ent) return;
-        noteSessions(ent, requests);
-        const done = GM_getValue(IMPORTED, {});
-        let news = false;
-        for (const q of requests) {
-          if (done[q.id] || (q.status !== 'Done' && q.status !== 'Failed')) continue;
-          done[q.id] = Date.now();
-          news = true;
-          if (q.status === 'Done' && q.answer) {
-            importer({ text: q.answer, lines: q.lines.split(/[,\s]+/).filter(Boolean).map(Number), title: `Claude Code answer · ${q.id}`, ref: q.id, kind: q.kind || '', session: q.session || '' });
-            D.msg = 'Claude Code answered. Its answer is saved below and in the case doc.';
-          } else D.msg = `Claude Code couldn't finish the research: ${q.answer || 'no reason given'}`;
-        }
-        if (news) GM_setValue(IMPORTED, done);
-        if (!requests.some(q => q.status === 'Waiting' || q.status === 'Researching')) {
-          D.research = null;
-          GM_deleteValue(`desk:research:${ent.id}`);
-          news = true;
-        }
-        if (news) changed();
-      } catch (e) { console.warn('[Dispute Desk] checking for Claude Code answers', e); }
+        if (o.signin) { D.msg = "Sign in to claude.ai in this browser (or open the research session) so Claude Code's answer can come back."; news = true; continue; }
+        if (o.error) { console.warn('[Dispute Desk] checking for Claude Code answers', o.error); continue; }
+        if (o.text) {
+          saveRequest(ent.id, { ...q, status: 'Done', answer: o.text, doneAt: Date.now() });
+          importer({ text: o.text, lines: q.lines || [], title: `Claude Code answer · ${q.id}`, ref: q.id, kind: q.kind || '', session: q.session });
+          D.msg = 'Claude Code answered. Its answer is going in Notes.';
+        } else if (o.failed || Date.now() - q.at > 3 * 3600000) {
+          const why = o.failed || 'no answer after 3 hours';
+          saveRequest(ent.id, { ...q, status: 'Failed', why });
+          D.msg = `Claude Code couldn't finish the research: ${why}`;
+        } else continue;
+        news = true;
+        const sid = ccSessionId(q.session);
+        GM_deleteValue(CC_RESULT_PREFIX + sid);
+        GM_deleteValue(CC_WANT_PREFIX + sid);
+      }
+      if (!requestsOf(ent.id).some(q => q.status === 'Researching')) {
+        D.research = null;
+        GM_deleteValue(`desk:research:${ent.id}`);
+        news = true;
+      }
+      if (news) changed();
     }
 
     /* ---- the card at the top of the Research tab */
-    function card(link) {
+    function card() {
       if (!onDashboard) return null;
       const ent = D.ent;
       if (!ent) return null;
       const chats = chatLinks(ent);
-      // Without the sheet, just the case's chats
-      if (!sheetsOn()) return chats.length ? h('div', { class: 'section' }, h('p', { class: 'label', text: `Case · ${kindOf(ent.type)}` }),
-        h('div', { class: 'order-card' }, h('div', { class: 'row', style: 'gap:12px;flex-wrap:wrap' }, chats))) : null;
-      // Whether the case is in the sheet yet, with its sheet and doc
-      const sc = D.sheetCase?.id === ent.id ? D.sheetCase : null;
+      const r = D.research || GM_getValue(`desk:research:${ent.id}`, null);
+      if (!chats.length && !r && !D.msg) return null;
       const a = (href, text) => h('a', { href, target: '_blank', rel: 'noopener', text });
       return h('div', { class: 'section' }, h('p', { class: 'label', text: `Case · ${kindOf(ent.type)}` }),
         h('div', { class: 'order-card' },
-          (() => {
-            const o = !sc && D.orphan?.id === ent.id ? D.orphan : null;
-            if (!o) return h('p', { class: 'hint', style: 'margin:0', text: sc ? 'In the Google Sheet.' : 'Not in the Google Sheet yet: claiming it adds it.' });
-            const n = o.requests.length;
-            return [h('p', { class: 'hint warn', style: 'margin:0', text: `Researched ${n === 1 ? 'once' : `${n} times`} in Claude Code, but not in the Google Sheet (its row may have been deleted).` }),
-              h('div', { class: 'row', style: 'margin-top:6px' }, h('button', { class: 'secondary', type: 'button', text: o.busy ? 'Adding…' : 'Add to the Google Sheet', disabled: o.busy,
-                title: "Adds the case's row back, and puts Claude Code's answers in a new case doc", onclick: () => addToSheet() }))];
-          })(),
-          (sc || chats.length > 0) && h('div', { class: 'row', style: 'gap:12px;margin-top:6px;flex-wrap:wrap' }, sc?.sheet && a(sc.sheet, 'Sheet'), sc?.doc && a(sc.doc, 'Case doc'), chats),
+          chats.length > 0 && h('div', { class: 'row', style: 'gap:12px;flex-wrap:wrap' }, chats),
           // Research out with Claude Code: when, its session, and whether the session started
-          (() => {
-            const r = D.research || GM_getValue(`desk:research:${ent.id}`, null);
-            if (!r) return null;
-            return h('p', { class: 'hint' }, `Research for Claude Code (${r.what}) sent ${shortDate(r.at)}. Its answer shows up below by itself. `,
-              r.session && a(r.session, 'Open the research session'),
-              r.fireError && h('span', { class: 'warn', text: `The cloud session didn't start (${r.fireError}). Press Research in Claude Code to try again.` }));
-          })(),
+          r && h('p', { class: 'hint' }, `Research for Claude Code (${r.what}) sent ${shortDate(r.at)}. Its answer shows up below by itself. `,
+            r.session && a(r.session, 'Open the research session'),
+            r.fireError && h('span', { class: 'warn', text: `The cloud session didn't start (${r.fireError}). Press Research in Claude Code to try again.` })),
           D.msg && h('p', { class: `hint ${D.state === 'error' ? 'err' : 'ok'}`, text: D.msg })));
     }
 
-    /* ---- Prompts: the team's edits to the research prompts, one row per piece (promptPieces) in the sheet's Prompts tab */
-    // The team's texts into PROMPTS_KEY, when they're older than 10 minutes (or now, with force)
-    async function loadPrompts(force) {
-      if (!sheetsOn()) { GM_deleteValue(PROMPTS_KEY); return null; }
-      const from = cfg().sheetsUrl;
-      const have = GM_getValue(PROMPTS_KEY, null);
-      if (!force && have?.from === from && Date.now() - have.at < 10 * 60000) return have;
-      const { texts = {} } = await sheetsCall('prompts', null);
-      const v = { at: Date.now(), from, texts };
-      GM_setValue(PROMPTS_KEY, v);
-      return v;
-    }
-    // Makes the sheet's Prompts tab (when there isn't one yet) and adds a row, with the built-in text, for every piece
-    // it doesn't have. Rows already there are left as the team wrote them.
-    async function setupPrompts(say = () => {}) {
-      if (!sheetsOn()) throw new Error('Set up the Google Sheet first (its web app address and secret, above).');
-      say('Adding the prompts to the Prompts tab of the Google Sheet…');
-      const r = await sheetsCall('setupPrompts', null, { pieces: promptPieces() });
-      await loadPrompts(true);
-      return { made: r.made, added: r.added, url: r.url };
-    }
-    // How many pieces the team has changed from the built-in text, and when they were last read
-    function promptsInfo() {
-      const v = GM_getValue(PROMPTS_KEY, null);
-      if (!v) return null;
-      const edited = promptPieces().filter(p => { const t = v.texts[p.key]; return typeof t === 'string' && t.trim() && t.trim() !== p.text.trim(); }).length;
-      return { at: v.at, edited, rows: Object.keys(v.texts).length };
-    }
-    if (onDashboard) {
-      const refresh = () => loadPrompts().catch(e => console.warn('[Dispute Desk] prompts', e));
-      setTimeout(refresh, 0);
-      setInterval(refresh, 10 * 60000);
-    }
-
-    /* ---- comments on the case: the sheet's Comments tab, everyone's, read for the Research tab, and yours, posted from it */
-    // Who you are in the Comments tab ("Your name" in Settings, else your portal name)
-    const sheetName = async () => GM_getValue(AUTHOR_KEY, '') || D.myName || (await portalName()) || 'Someone';
-    async function loadSheetComments(ent) {
-      if (!sheetsOn()) { D.comments = { id: ent.id, state: 'off', list: [] }; changed(); return; }
-      D.comments = { id: ent.id, row: '', state: 'loading', list: [] };
-      changed();
-      try {
-        const me = await sheetName();
-        const { comments = [] } = await sheetsCall('comments', caseContext(ent));
-        if (D.ent !== ent) return;
-        D.comments = { id: ent.id, row: '', state: 'ready', list: comments.map((c, i) => ({ id: String(i), who: c.who, at: c.at, time: c.at, text: c.text, mine: c.who === me })) };
-      } catch (e) {
-        if (D.ent !== ent) return;
-        D.comments = { id: ent.id, row: '', state: 'error', list: [], error: e.message };
-      }
-      changed();
-    }
-    async function loadComments() {
-      if (D.ent) return loadSheetComments(D.ent);
-    }
-    // For the Research tab: the open case's comments, loaded when the case changed
-    function commentsFor() {
-      if (!D.ent) return null;
-      if (D.comments?.id !== D.ent.id) {
-        D.comments = { id: D.ent.id, row: '', state: 'loading', list: [] };
-        setTimeout(() => loadComments(), 0);
-      }
-      return D.comments;
-    }
-
-    // Posts a comment: a row in the sheet's Comments tab (the case's row is made if it's new) and a line in its doc.
-    // Like the sheet's other writes, nothing is written in the portal's test mode.
-    async function postComment(text) {
-      if (!sheetsOn() || !D.ent) throw new Error('Set up the Google Sheet first (Settings).');
-      if (dryRun()) throw new Error("the portal is in test mode, so nothing is written to the team's sheet.");
-      text = String(text || '').trim();
-      if (!text) throw new Error('Write the comment first.');
-      const ent = D.ent;
-      const who = await sheetName();
-      const { comment } = await sheetsCall('comment', caseContext(ent), { who, text });
-      if (D.ent === ent) {
-        const cm = D.comments?.id === ent.id && D.comments.state !== 'error' ? D.comments : { id: ent.id, row: '', state: 'ready', list: [] };
-        D.comments = { ...cm, state: 'ready', list: [...cm.list, { id: String(cm.list.length), who, at: comment?.at || stamp(), time: comment?.at || '', text, mine: true }] };
-      }
-      changed();
-      return comment;
-    }
-
-    // Case details from the Research tab: the Front, Slack and AI chat links go in the row (the answer we found
-    // reaches the sheet and doc through onAnswer). Says where it saved, or '' when the sheet isn't set up.
-    async function saveCaseDetails({ front, slack, chat }) {
-      if (!D.ent || dryRun() || !sheetsOn()) return '';
-      if (front || slack || chat) await sheetsCall('links', caseContext(D.ent), { front, slack, chat, create: true });
-      return 'the Google Sheet';
-    }
-
     return {
-      researchOn, researchMissing, sheetsOn, saveCaseDetails,
-      // Cases are tracked (the Google Sheet is set up)
-      tracking: () => sheetsOn(),
-      loadPrompts, setupPrompts, promptsInfo, commentsFor, loadComments, postComment,
-      // The open case's Front, Slack and AI chat links, where they're known (its row in the sheet)
-      caseLinks: () => (sheetsOn() && D.sheetCase && D.ent && D.sheetCase.id === D.ent.id && D.sheetCase.links) || {},
-      // The open case's Google Doc, for the Doc tab
-      caseDoc: () => (sheetsOn() && D.sheetCase && D.ent && D.sheetCase.id === D.ent.id ? D.sheetCase.doc || '' : ''),
-      docNote: async text => {
-        if (!sheetsOn() || !D.ent) throw new Error('No case doc for this page.');
-        return sheetsCall('note', caseContext(D.ent), { text: `${(await portalName()) || 'Note'}: ${text}` });
-      },
-      // The row's Front, Slack or AI chat link (only for a case already in the sheet)
-      sheetsLinks: links => (sheetsOn() && D.ent && !dryRun() ? sheetsCall('links', caseContext(D.ent), links) : Promise.resolve(null)),
-      sheetsPing: async () => {
-        const r = await gmRequest({ method: 'POST', url: cfg().sheetsUrl, timeout: 30000, headers: { 'Content-Type': 'text/plain;charset=utf-8' }, data: JSON.stringify({ secret: cfg().sheetsSecret, action: 'ping' }) });
-        let j = null;
-        try { j = JSON.parse(r.responseText); } catch { /* not JSON */ }
-        if (!j?.ok) throw new Error(j?.error || `The web app answered ${r.status}.`);
-        return j.version;
-      },
+      researchOn, researchMissing,
       myName: () => D.myName || '',
       // The case in plain lines (the portal's own data), for a chat that starts without the research prompt
       caseFacts: () => { try { return D.ent ? caseContext(D.ent).facts : []; } catch { return []; } },
-      dryRun, testMode, onRoute, setPageData, onAnswer, queueResearch, pollAnswers, card, caseHistory,
+      testMode, onRoute, setPageData, queueResearch, pollAnswers, card, caseHistory,
       // The case on screen's research chats: its Claude Code session and its claude.ai chat, where known
       chatUrls: () => chatUrls(),
       subscribe: fn => listeners.add(fn),
@@ -3827,14 +3356,13 @@
         } catch { return {}; }
       },
       portalItems: () => { try { const e = D.ent || currentEntity(); return e ? caseContext(e).facts.filter(f => /^Item \d+:/.test(f)) : []; } catch { return []; } },
-      debug: () => ({ caseContext, currentEntity, captured, describe, entityFromWorkOrder, screenings, D }),
+      debug: () => ({ caseContext, currentEntity, captured, entityFromWorkOrder, screenings, D }),
     };
   })();
   /* ------------------------------------------- dashboard: the portal's own data (queue and bulk actions) */
 
   // The portal's GraphQL, called the way the portal calls it: same origin, your sign-in, and the
   // x-app-mode header from its Live/Test switch. Without that header every call silently goes to TEST data.
-  // Calls go through the page's fetch, so the desk records bulk actions in the sheet like your clicks.
   const portal = (() => {
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     function mode() {
@@ -4669,7 +4197,7 @@
         title: busy ? 'A research run is still going (see the bar above the list)' : 'Start Claude Code research on every order this list shows, one per ×N stack',
         onclick: () => researchAll(rows) });
     }
-    // The bulk bar's Claim & research: claim what nobody has (a ×N row's copies with it, kept out of the sheet),
+    // The bulk bar's Claim & research: claim what nobody has (a ×N row's copies with it),
     // then research every selected row that isn't someone else's, in the background run (Research all's)
     // What the selection needs: who to claim (nobody has them), and which to research (one per ×N stack, not
     // someone else's)
@@ -4690,7 +4218,6 @@
         + `${copies ? `The ${copies} identical copies behind ×N rows ${toClaim.some(r => copyIds.has(r.id)) ? "are claimed with them but " : "are"} not researched separately. ` : ''}${theirs.length ? `${theirs.length} claimed by someone else ${theirs.length === 1 ? 'is' : 'are'} left alone. ` : ''}`
         + `Research starts in background tabs, at most ${perHour()} an hour, and ones already researched (by anyone) are skipped. Keep a queue tab open.\n\nPortal mode: ${portal.mode().toUpperCase()}`)) return;
       if (toClaim.length) {
-        quietSheet(toClaim.filter(r => copyIds.has(r.id)).flatMap(r => [r.id, r.sid]));
         const ids = toClaim.map(r => r.id);
         const res = await merged.holding(ids, () => portal.act('BrokerageWorkOrderClaim', ids));
         const done = new Set(res.done);
@@ -4710,7 +4237,7 @@
       if (!rows.length) { toast('Nothing to check: select open disputes or orders first.', true); return; }
       const sent = rows.filter(r => GM_getValue(`desk:patent:${r.sid}`, null)).length;
       if (!confirm(`Run a quick patent check on ${rows.length - sent} order${rows.length - sent === 1 ? '' : 's'}?\n\n`
-        + `Claude Code only checks whether the drug is patented in the US (FDA Orange Book) and whether generics are approved. The answer goes in each case doc and its Answer cell. Nothing is claimed, and the full research can still be run later.`
+        + `Claude Code only checks whether the drug is patented in the US (FDA Orange Book) and whether generics are approved. The answer goes in each dispute's Notes. Nothing is claimed, and the full research can still be run later.`
         + `${sent ? `\n\n${sent} already checked from this computer ${sent === 1 ? 'is' : 'are'} skipped.` : ''}\n\nIt starts in background tabs, at most ${perHour()} an hour. Keep a queue tab open.\n\nPortal mode: ${portal.mode().toUpperCase()}`)) return;
       bulk.start(rows, { kind: 'selected', task: 'patent' });
       S.sel.clear();
@@ -4724,7 +4251,7 @@
       const hours = Math.ceil(todo / perHour());
       if (!confirm(`Start Claude Code research on ${todo} order${todo === 1 ? '' : 's'}?\n\n`
         + `${sent ? `${sent} already sent for research ${sent === 1 ? 'is' : 'are'} skipped. ` : ''}${copies ? `The ${copies} identical copies in ×N rows aren't researched separately. ` : ''}`
-        + `Each opens for a moment in a background tab, gets its Google Sheet row and case doc, and starts its own cloud session, like pressing Research in Claude Code.\n\n`
+        + `Each opens for a moment in a background tab, starts its own cloud session, like pressing Research in Claude Code.\n\n`
         + `${routines().length > 1 ? `Your ${routines().length} routines start` : 'The routine starts'} at most ${perHour()} an hour, so ${todo > perHour() ? `this takes about ${hours} hours` : 'this starts within minutes'}. Keep a queue tab open; you can work in other tabs. Every session uses your usage credits (fast mode).\n\nPortal mode: ${portal.mode().toUpperCase()}`)) return;
       bulk.start(rows);
       render();
@@ -4958,7 +4485,7 @@
       if (!done && !live?.at) return null;
       const failed = live?.at && !live.session;
       const title = failed ? `Research was asked ${ageText(live.at)} ago, but its session didn't start${live.fireError ? `: ${live.fireError}` : ''}`
-        : live?.at ? `Researching in Claude Code (started ${ageText(live.at)} ago); the answer comes to the case doc`
+        : live?.at ? `Researching in Claude Code (started ${ageText(live.at)} ago); the answer comes to its Notes`
           : `You started research on this ${ageText(done.at)} ago (${done.how})`;
       return h('span', { class: `${cls} cq-res${failed ? ' cq-res-bad' : live?.at ? ' cq-res-live' : ''}`, text: '✦', title, 'aria-label': title });
     }
@@ -5033,7 +4560,6 @@
     // A stacked row claims all of its identical copies with it
     async function claimOne(r) {
       const rows = [r, ...(r._copies || [])];
-      quietSheet((r._copies || []).flatMap(c => [c.id, c.sid]));
       const res = await merged.holding(rows.map(x => x.id), () => portal.act('BrokerageWorkOrderClaim', rows.map(x => x.id)));
       if (res.failed.length && !res.done.length) { toast(`Couldn't claim ${r.ref}: ${res.failed[0].error}`, true); return; }
       const done = new Set(res.done);
@@ -5131,7 +4657,7 @@
         batchUnlocked() && desk.researchOn() ? (() => {
           const n = patentRows().length;
           return h('button', { class: 'btn small', type: 'button', text: `Patent check${n ? ` ${n}` : ''}`, disabled: !n,
-            title: 'Quick Claude Code check of whether the drug on each selected order is patented in the US (Orange Book) and whether generics are approved. Nothing is claimed; the answer goes in the case doc.', onclick: () => patentCheckSelected() });
+            title: 'Quick Claude Code check of whether the drug on each selected order is patented in the US (Orange Book) and whether generics are approved. Nothing is claimed; the answer goes in its Notes.', onclick: () => patentCheckSelected() });
         })() : null,
         !batchUnlocked() ? null : BULK.map(a => {
           const n = sel.filter(r => (!r.closed || a.key === 'note') && a.can(r, S.me?.id)).length;
@@ -5660,12 +5186,10 @@
         msg.hidden = true;
         go.disabled = cancel.disabled = true;
         bar.hidden = false;
-        quietSheet(ok.filter(r => copyIds.has(r.id)).flatMap(r => [r.id, r.sid]));   // a stack's copies: only its parent goes in the sheet
         let ids = ok.map(r => r.id);
         const pre = [];
         if (unclaimed.length) {
-          // Claimed only to act on: kept out of the Google Sheet (claim and escalation both), no case doc, no research
-          quietSheet(unclaimed.flatMap(r => [r.id, r.sid]), 10 * 60000);
+          // Claimed only to act on: no research
           const c = await merged.holding(unclaimed.map(r => r.id), () => portal.act('BrokerageWorkOrderClaim', unclaimed.map(r => r.id)));
           for (const f of c.failed) pre.push({ id: f.id, error: `couldn't claim it first (${f.error})` });
           const bad = new Set(c.failed.map(f => f.id));
@@ -6307,13 +5831,6 @@
       if (!take.length) return;
       run(async () => {
         say(status, `Claiming ${take.length} in ${portal.mode().toUpperCase()} mode…`);
-        // Identical ones already known (from the queue's stacking): only the first of each goes in the sheet
-        const firsts = new Set();
-        for (const r of take) {
-          const k = stackShape(r);
-          if (!k || /^(none|err):/.test(k) || !firsts.has(k)) { if (k) firsts.add(k); continue; }
-          quietSheet([r.id, r.sid]);
-        }
         const res = await portal.act('BrokerageWorkOrderClaim', take.map(r => r.id), {}, progress);
         const byId = new Map(take.map(r => [r.id, r]));
         await loadRows();
@@ -6401,10 +5918,7 @@
       });
       return { n, failed };
     }
-    // Every group's copies past its first stay out of the Google Sheet: its first one is the case there
-    const quietCopies = groups => quietSheet(groups.flatMap(g => g.members.slice(1).flatMap(m => [m.r.id, m.r.sid, m.d?.id])));
     async function saveGroups(groups) {
-      quietCopies(groups);
       const work = groups.flatMap(g => disputeState(g).toSave.map(m => ({ g, m })));
       const { n, failed } = await eachCopy(work, 'Saving decisions', async ({ g, m }) => refreshMember(m, await decideDispute(m.d.id, m.d.organizationId,
         m.slots.map((s, i) => ({ claimId: s.claim.id, verdict: g.drafts[i].verdict, note: g.drafts[i].note.trim(),
@@ -6421,7 +5935,6 @@
       const ms = groups.filter(g => g.drafts).flatMap(g => disputeState(g).toComplete);
       if (!ms.length) return;
       if (!confirm(`Complete ${plural(ms.length, 'dispute')} in ${portal.mode().toUpperCase()} mode?\n\nEach is completed with the decisions saved on it, the same as the portal's Complete button. This can't be undone from here.`)) return;
-      quietCopies(groups.filter(g => g.drafts));
       run(async () => {
         const { n, failed } = await eachCopy(ms.map(m => ({ m })), 'Completing', async ({ m }) => refreshMember(m, await completeDispute(m.d.id, m.d.organizationId)));
         return result(`${S.stop ? 'Stopped. ' : ''}Completed`, plural(n - failed.length, 'dispute'), failed);
@@ -6430,7 +5943,6 @@
     function noteGroup(g) {
       const text = g.note.trim();
       if (!text) { say(status, 'Write the note first.', 'err'); return; }
-      quietCopies([g]);
       run(async () => {
         const res = await portal.act('BrokerageWorkOrderNote', g.members.map(m => m.r.id), { note: text }, progress);
         return result('Added the note to', plural(res.done.length, 'order'), res.failed.map(f => `${f.id}: ${f.error}`));
@@ -6448,7 +5960,6 @@
       const verdict = g.dp && DP_VERDICTS[g.resolution];
       const what = verdict ? `${verdict.split(' — ')[0]} ${plural(n, 'denied-party review')} ("${verdict}", resolved as ${RESOLUTIONS[g.resolution]})` : `Resolve ${plural(n, 'order')} as "${RESOLUTIONS[g.resolution]}"`;
       if (!confirm(`${what} in ${portal.mode().toUpperCase()} mode?${g.note.trim() ? `\n\nNote: ${g.note.trim()}` : ''}`)) return;
-      quietCopies([g]);
       run(async () => {
         const res = await portal.act('BrokerageWorkOrderResolve', g.members.map(m => m.r.id), { resolution: g.resolution, ...(g.note.trim() ? { note: g.note.trim() } : {}) }, progress);
         await loadRows();
@@ -6796,7 +6307,6 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       if (!m) { next(); return; }
       Object.assign(R, { job, stop: false, cancel: false, counting: false });
       R.msgs[m.lead] = '';
-      quietSheet(m.copies.flatMap(c => [c.id, c.wo]));
       try {
         if (job.kind === 'wo') R.msgs[m.lead] = await workOrderCopies(m, job.op, job.vars);
         else {
@@ -7055,7 +6565,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
   }
 
   // Each order opens in a background tab (#zt-bulk=job:n), which researches it the way the Research tab's
-  // "Research in Claude Code" does (its Google Sheet row, case doc and chat link included) and reports back;
+  // "Research in Claude Code" does (its chat link included) and reports back;
   // the tab is then closed. A few at a time, and never more starts than the routine allows in an hour: the rest
   // wait their turn, so hundreds can be left running. Kept on this computer, so a closed queue tab can carry on.
   const BULK_KEY = 'zt:bulk:research';
@@ -7124,12 +6634,6 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
           it.state = 'waiting';
           j.waitUntil = Date.now() + (r.retryAfter ? r.retryAfter * 1000 : 15 * 60000);
           j.note = `The routine's hourly limit was reached: carrying on at ${new Date(j.waitUntil).toLocaleTimeString()}.`;
-        } else if (r && !r.session && /Google Sheet: .*(took too long|Lock timeout|couldn't reach|answered 5\d\d)|it's busy/i.test(r.error || '') && (it.tries || 0) < 2) {
-          // The sheet was busy: back in line, a pause, then one at a time for 10 minutes
-          Object.assign(it, { state: 'waiting', tries: (it.tries || 0) + 1 });
-          j.waitUntil = Date.now() + 45000;
-          j.slowUntil = Date.now() + 10 * 60000;
-          j.note = `The Google Sheet is busy: carrying on one at a time at ${new Date(j.waitUntil).toLocaleTimeString()}.`;
         } else if (r?.skipped) Object.assign(it, { state: 'skipped', why: r.error || 'already researched' });
         else if (r) Object.assign(it, { state: r.session ? 'started' : 'failed', session: r.session || '', why: r.error || '' });
         else Object.assign(it, { state: 'failed', why: t.handle.closed ? 'its tab was closed before it finished' : "its page didn't finish in time" });
@@ -7142,13 +6646,13 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         if (it.state !== 'running' || tabs.has(i)) continue;
         const r = GM_getValue(resKey(j, i), null);
         if (r) { Object.assign(it, { state: r.session ? 'started' : 'failed', session: r.session || '', why: r.error || '' }); GM_deleteValue(resKey(j, i)); }
-        else Object.assign(it, { state: 'failed', why: 'the queue tab was closed while it ran (it may have started: check the sheet before trying again)' });
+        else Object.assign(it, { state: 'failed', why: 'the queue tab was closed while it ran (it may have started: check its Notes before trying again)' });
       }
       // More, within the hour's allowance
       if (!j.paused && Date.now() >= (j.waitUntil || 0)) {
         if (j.waitUntil) { j.waitUntil = 0; j.note = ''; }
         if (portal.mode() !== j.mode) { j.paused = true; j.note = `The portal is in ${portal.mode().toUpperCase()} mode now, but this was started in ${j.mode.toUpperCase()} mode: paused.`; }
-        while (!j.paused && tabs.size < ((j.slowUntil || 0) > Date.now() ? 1 : BULK_TABS) && tabs.size < fireRoom()) {
+        while (!j.paused && tabs.size < BULK_TABS && tabs.size < fireRoom()) {
           const i = j.items.findIndex(x => x.state === 'waiting');
           if (i < 0) break;
           j.items[i].state = 'running';
@@ -7302,7 +6806,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         }
         let sec = section(kind, text, ref, at, chat);
         const room = MAX_BYTES - new Blob([rest]).size - 200;
-        if (new Blob([sec]).size > room) sec = `${sec.slice(0, Math.max(0, room))}\n\n*(Cut short to fit the notes. The whole answer is in the case doc.)*\n\n***`;
+        if (new Blob([sec]).size > room) sec = `${sec.slice(0, Math.max(0, room))}\n\n*(Cut short to fit the notes. The whole answer is in its research chat.)*\n\n***`;
         const body = `${sec}\n\n${rest.trim()}`.trim() + '\n';
         const r = await write(id, cur, body);
         if (r.status === 409) { await sleep(800); continue; }
@@ -7319,7 +6823,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     }
     // ---- Earlier Claude research: every past answer of a dispute, with its research chats, in one section after the
     // current answers. Each run only adds what isn't there yet (answers by their ref, links by address); nothing in it is
-    // changed. A dispute with no answer gets no section: links alone (the case doc, the sheet row, Front, Slack) only
+    // changed. A dispute with no answer gets no section: links alone only
     // bloat the Notes, and a links-only section an earlier version wrote is taken out.
     const ENTRY_MAX = 12000;   // characters of one past answer
     const iso = d => { const t = typeof d === 'number' ? d : Date.parse(String(d || '').replace(' ', 'T')); return t ? new Date(t).toISOString().slice(0, 10) : ''; };
@@ -7335,7 +6839,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     function entryText(a) {
       const meta = [`ref ${a.key}`, a.author && `saved by ${a.author}`, a.lines?.length && `line${a.lines.length > 1 ? 's' : ''} ${a.lines.join(', ')}`].filter(Boolean).join(' · ');
       let text = tidy(a.text, true);
-      if (text.length > ENTRY_MAX) text = `${text.slice(0, ENTRY_MAX)}…\n\n*(Cut short. The whole answer is in the case doc.)*`;
+      if (text.length > ENTRY_MAX) text = `${text.slice(0, ENTRY_MAX)}…\n\n*(Cut short. The whole answer is in its research chat.)*`;
       return [`### ${a.label}${a.date ? ` · ${a.date}` : ''}`, '', `*${meta}*`, '', text].join('\n');
     }
     // { answers: [{ key, label, date, text, author?, lines?, also? }], links: [{ label, url }] }; false when nothing changed
@@ -7393,7 +6897,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         const build = list => [...head, ...linkPart, ...list.flatMap(e => ['', e.text]), '', '***'].join('\n');
         while (kept.length && new Blob([build(kept)]).size > room) kept = kept.slice(0, -1);
         let sec = build(kept);
-        if (kept.length < all.length) sec = sec.replace(/\n\*\*\*$/, `\n\n*(${all.length - kept.length} older answer${all.length - kept.length === 1 ? '' : 's'} didn't fit in the notes: they're in the case doc.)*\n\n***`);
+        if (kept.length < all.length) sec = sec.replace(/\n\*\*\*$/, `\n\n*(${all.length - kept.length} older answer${all.length - kept.length === 1 ? '' : 's'} didn't fit in the notes: they're in their research chats.)*\n\n***`);
         // In its old place, or after the current answers at the top
         let at = b ? b.start : 0;
         if (!b) {
@@ -7723,7 +7227,6 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
 
     const body = h('div', { class: 'body' });
     const status = h('div', { class: 'status', role: 'status' });
-    const RESEARCH_LOG_KEY = 'zt:researchLog';   // Claude Code also writes its full research log for the case doc
     // In the portal's Research tool (duty disputes): the button that takes the place of its Copy prompt, and a line
     // under it saying how research is going. Both are the portal's own look (its classes), in the page.
     const rsBtn = h('button', { type: 'button', 'data-zt': 'research', onclick: () => {
@@ -7736,7 +7239,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     const eaBtn = h('button', { type: 'button', id: 'zt-entry-tool', 'aria-pressed': 'false', title: 'Entry Assistant: HTS codes, notes, duties and CBP rulings for this order',
       onclick: () => { if (cardOpen && view === 'entry') close(); else openWindow('entry'); } },
       svgIcon(ICONS.book, 'h-4 w-4 shrink-0'), 'Entry Assistant');
-    // This page's case, as the queue and the sheet name it
+    // This page's case, as the queue names it
     const entityFromPathHere = () => {
       let m = location.pathname.match(/^\/duty-disputes\/(duty_dispute_(?!item_)[A-Za-z0-9]+)/);
       if (m) return { id: m[1] };
@@ -7935,7 +7438,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       say(codeNote, 'Locked. Bulk actions, stacking, Research all and Batch work are off again (a research run going is paused).');
     }
 
-    // Update: opens this script's own install link (the main one or the Sheets copy, whichever is installed), where
+    // Update: opens this script's own install link, where
     // Tampermonkey offers the newest version
     const updateUrl = (typeof GM_info !== 'undefined' && (GM_info.script?.downloadURL || GM_info.script?.updateURL))
       || 'https://gist.githubusercontent.com/kars3n-zonos/9dd13b6c4c3ea4d1d6a876d45002c0a3/raw/zonos-dispute-researcher.user.js';
@@ -7968,8 +7471,8 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     }
     // Checked when the settings open (GitHub at most every 15 minutes)
     // ---- Past research into Notes: each dispute's earlier Claude answers and research chats go in its Notes, in an
-    // "Earlier Claude research" section. From the Google Sheet (its Research tab's answers and sessions, its row's links,
-    // case doc and sheet), the shared answers server, and what's saved on this computer (answers, claude.ai chats).
+    // "Earlier Claude research" section. From the shared answers server and what's saved on this computer (answers,
+    // Claude Code research and its sessions, claude.ai chats).
     // Notes are shared, so one run fills them in for everyone; anyone else's run adds what only their computer had.
     const FILLED_KEY = 'zt:notesFilled';   // { live|test: { disputeId: when } }
     const filled = () => GM_getValue(FILLED_KEY, {});
@@ -7989,38 +7492,23 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       if (mine) links.push({ label: 'Claude Code session', url: mine });
       return { answers, links };
     }
-    // What the Google Sheet has on it: Claude Code's answers and sessions, and its row's links, doc and sheet
-    async function sheetPast(id) {
+    // This computer's Claude Code research on it: its answers and sessions
+    function codePast(id) {
       const answers = [];
       const links = [];
-      const hist = await desk.caseHistory(id);
-      for (const q of hist.requests) {
+      for (const q of desk.caseHistory(id).requests) {
         const patent = PATENT_KIND_RE.test(q.kind || '');
-        if (q.session) links.push({ label: `Claude Code session${patent ? ' (patent check)' : ''}${q.asked ? `, ${String(q.asked).slice(0, 10)}` : ''}`, url: q.session });
-        if (q.status === 'Done' && q.answer) answers.push({ key: `cc:${q.id}`, also: q.id, label: patent ? 'Claude Code patent check' : 'Claude Code answer', date: portalNotes.iso(q.asked), text: q.answer,
-          lines: String(q.lines || '').split(/[,\s]+/).filter(Boolean) });
+        if (q.session) links.push({ label: `Claude Code session${patent ? ' (patent check)' : ''}, ${portalNotes.iso(q.at).slice(0, 10)}`, url: q.session });
+        if (q.status === 'Done' && q.answer) answers.push({ key: `cc:${q.id}`, also: q.id, label: patent ? 'Claude Code patent check' : 'Claude Code answer', date: portalNotes.iso(q.at), text: q.answer, lines: (q.lines || []).map(String) });
       }
-      const L = hist.links || {};
-      if (L.chat) links.push({ label: /claude\.ai\/code\//.test(L.chat) ? 'Claude Code session' : /claude\.ai\//.test(L.chat) ? 'claude.ai chat' : 'AI chat', url: L.chat });
-      if (hist.doc) links.push({ label: 'Case doc (Google Doc)', url: hist.doc });
-      if (hist.sheet) links.push({ label: 'Google Sheet row', url: hist.sheet });
-      if (L.front) links.push({ label: 'Front conversation', url: L.front });
-      if (L.slack) links.push({ label: 'Slack thread', url: L.slack });
-      return { answers, links, error: hist.error };
+      return { answers, links };
     }
-    // `light`: a dispute whose Notes someone already filled in gets only what this computer adds (no sheet calls), so
-    // everyone's background runs together read the sheet about once per dispute
-    async function fillNotes(id, { light = false } = {}) {
+    async function fillNotes(id) {
       const local = await localPast(id);
-      if (light && await portalNotes.hasHistory(id)) {
-        const added = await portalNotes.mergeHistory(id, local);   // also takes out a links-only section
-        markFilled(id);
-        return { added, error: '' };
-      }
-      const sheet = await sheetPast(id);
-      const added = await portalNotes.mergeHistory(id, { answers: [...sheet.answers, ...local.answers], links: [...sheet.links, ...local.links] });
-      if (!sheet.error) markFilled(id);
-      return { added, error: sheet.error };
+      const code = codePast(id);
+      const added = await portalNotes.mergeHistory(id, { answers: [...code.answers, ...local.answers], links: [...code.links, ...local.links] });
+      markFilled(id);
+      return { added, error: '' };
     }
     // The dispute on screen, by itself, a few seconds after it opens: once a day at most
     let fillTimer = 0;
@@ -8075,7 +7563,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         const ids = new Set();
         for (const n of lists.flat()) { const sid = n.subject?.id || n.subjectKey || ''; if (/^duty_dispute_(?!item_)\w+$/.test(sid)) ids.add(sid); }
         // and any dispute this computer has answers or chats for
-        for (const k of GM_listValues()) { const m = k.match(/(?:^zdr:(?:notes|chaturl|dispute):|^desk:research:)(?:wo_)?(duty_dispute_(?!item_)\w+)$/); if (m) ids.add(m[1]); }
+        for (const k of GM_listValues()) { const m = k.match(/(?:^zdr:(?:notes|chaturl|dispute):|^desk:(?:research|requests):)(?:wo_)?(duty_dispute_(?!item_)\w+)$/); if (m) ids.add(m[1]); }
         const done = filled()[mode] || {};
         const todo = [...ids].filter(id => (!auto && fillAgain.querySelector('input').checked) || !done[id]);
         let n = 0, added = 0, failed = 0;
@@ -8083,14 +7571,14 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         const work = async () => {
           while (todo.length && !run.stop && portal.mode() === mode) {
             const id = todo.shift();
-            try { const r = await fillNotes(id, { light: auto }); if (r.added) added++; if (r.error) { failed++; errors.push(r.error); } }
+            try { const r = await fillNotes(id); if (r.added) added++; if (r.error) { failed++; errors.push(r.error); } }
             catch (e) { failed++; errors.push(e.message); }
             n++;
             beat();
             say(fillNote, `${auto ? 'Running by itself: ' : ''}${n} of ${n + todo.length} disputes · ${added} Notes filled in${failed ? ` · ${failed} couldn't be read (they're tried again next time)` : ''}${run.stop ? ' · stopping…' : ''}`);
           }
         };
-        // Two at a time from the button; one at a time when it runs by itself, to go easy on the Google Sheet
+        // Two at a time from the button; one at a time when it runs by itself
         await Promise.all(auto ? [work()] : [work(), work()]);
         if (!run.stop && portal.mode() === mode) GM_setValue(FILL_ALL_KEY, { ...GM_getValue(FILL_ALL_KEY, {}), [mode]: Date.now() });
         console.info(`[Tools] earlier research into Notes: ${n} disputes, ${added} filled in, ${failed} not read`);
@@ -8112,7 +7600,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     setTimeout(autoFill, 20000);
     setInterval(autoFill, 5 * 60000);
     window.addEventListener('pagehide', () => { if (fillRun) GM_deleteValue(FILL_OWNER_KEY); });
-    const fillGroup = group('Earlier research into Notes', "Puts every duty dispute's earlier Claude answers and research chats (Claude Code sessions, claude.ai chats, the case doc and sheet row, Front and Slack) in its Notes, in an \"Earlier Claude research\" section, only where there's an answer: a dispute with links but no answer gets nothing. From the Google Sheet, the shared answers server and this computer. It runs by itself once on each computer (live mode, in the background, one dispute at a time), and a dispute you open is filled in by itself too; Fill in Notes runs it now. Notes are shared, so one run fills them in for everyone; a teammate's adds what only their computer had. Nothing already in the Notes is changed.",
+    const fillGroup = group('Earlier research into Notes', "Puts every duty dispute's earlier Claude answers and research chats (Claude Code sessions, claude.ai chats) in its Notes, in an \"Earlier Claude research\" section, only where there's an answer: a dispute with links but no answer gets nothing. From the shared answers server and this computer. It runs by itself once on each computer (live mode, in the background, one dispute at a time), and a dispute you open is filled in by itself too; Fill in Notes runs it now. Notes are shared, so one run fills them in for everyone; a teammate's adds what only their computer had. Nothing already in the Notes is changed.",
       h('div', { class: 'row' }, fillBtn), fillAgain, fillNote);
 
     const settingsBody = h('div', { class: 'body' },
@@ -8122,16 +7610,14 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         h('div', { class: 'row' }, entryUrlInput),
         h('div', { class: 'row', style: 'margin-top:6px' }, tokenInput, btn('Save', saveEntry), btn('Test', () => testConnection())),
         tokenNote),
-      group('Claude Code research', "Puts \"Research in Claude Code\" in the portal's Research tool (duty disputes), in place of Copy prompt: the request goes in the Research tab of the Google Sheet and starts your cloud routine, which researches it and sends its answer back. The answer is then added to the dispute's Notes and the case doc by itself. Without a routine, the button is \"Open in claude.ai\" instead. The routine needs to be able to reach script.google.com.",
+      group('Claude Code research', "Puts \"Research in Claude Code\" in the portal's Research tool (duty disputes), in place of Copy prompt: it starts your cloud routine with the whole research prompt, and once the session finishes, its last message (the answer) is read back from claude.ai and added to the dispute's Notes by itself. That uses your claude.ai sign-in in this browser. Without a routine, the button is \"Open in claude.ai\" instead.",
         h('div', { class: 'row' }, routineIdInput),
         h('div', { class: 'row', style: 'margin-top:6px' }, routineTokenInput, btn('Save', saveRoutine)),
         routineNote,
         h('p', { class: 'hint', style: 'margin:10px 0 0', text: 'Each routine starts at most 30 research sessions an hour. For more, make copies of your routine in claude.ai (same repo and environment) and add them here; starts are spread over all of them.' }),
         extraList,
         h('div', { class: 'row', style: 'margin-top:6px' }, btn('+ Add a routine', () => { const r = extraRow(); extraList.append(r); r.querySelector('input').focus(); }), btn('Save routines', saveExtra)),
-        extraNote,
-        h('label', { class: 'doc', style: 'margin-top:8px' }, h('input', { type: 'checkbox', checked: GM_getValue(RESEARCH_LOG_KEY, false) === true, onchange: e => GM_setValue(RESEARCH_LOG_KEY, e.target.checked) }),
-          h('span', { text: "Add Claude Code's full research log to the case doc (every search, page and source it checked, and how it reasoned), under its answer" }))),
+        extraNote),
       fillGroup,
       group('Analytics', 'Who resolved and claimed what, who holds what now, and orders by class and company, from every work order\'s history in the portal.',
         h('div', { class: 'row' }, btn('Open Analytics', () => { document.querySelector('.cl-modalCloseButton')?.click(); openWindow('analytics'); }))),
@@ -8704,7 +8190,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         rsBtn.disabled = researchBusy;
         rsBtn.dataset.chat = chat?.url || '';
         rsBtn.title = chat ? `Opens ${chat.what} for this dispute in a new tab, to pick up where it left off. "Research again" starts a new one.`
-          : cc ? "Sends this dispute to Claude Code (your cloud routine). Its answer is added to Notes below, and to the case doc, when it's done."
+          : cc ? "Sends this dispute to Claude Code (your cloud routine). Its answer is added to Notes below when it's done."
             : "Opens claude.ai with the research prompt and the order's files in its message box; nothing is sent until you press Enter there. Claude's answer is added to Notes below when it's done.";
         rsBtn.replaceChildren(svgIcon(chat ? ICONS.external : cc ? ICONS.bot : ICONS.external), label);
         // Research again: the portal's outline button, beside it
@@ -8790,8 +8276,8 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       const nid = disputeIdHere();
       if (nid) {
         portalNotes.addAnswer(nid, { text, kind: PATENT_KIND_RE.test(kind || '') ? 'patent' : 'cc', ref, chat: session })
-          .then(added => setStatus(added ? 'Claude Code answered: its answer is in Notes below, and in the case doc.' : 'Claude Code answered (its answer is already in Notes).', 'ok'))
-          .catch(e => setStatus(`Claude Code answered, but its answer couldn't be added to Notes (${e.message}). It's in the case doc.`, 'warn'));
+          .then(added => setStatus(added ? 'Claude Code answered: its answer is in Notes below.' : 'Claude Code answered (its answer is already in Notes).', 'ok'))
+          .catch(e => setStatus(`Claude Code answered, but its answer couldn't be added to Notes (${e.message}). It's kept on this computer, and Fill in Notes (Manage account > Tools) adds it.`, 'warn'));
       }
       if (!state) return;
       const d = state.data;
@@ -9203,9 +8689,9 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       }
     }
 
-    // The research state is redrawn at most once a frame, however many lookups, site searches and sheet updates finish at
+    // The research state is redrawn at most once a frame, however many lookups and site searches finish at
     // once. It's no longer shown (the portal has its own Research tool), but drawing it is what saves a claude.ai answer
-    // and keeps the case's facts current for the sheet. (drawQueued is declared with `view`.)
+    // and keeps the case's facts current for the prompts. (drawQueued is declared with `view`.)
     function render() {
       if (drawQueued) return;
       drawQueued = requestAnimationFrame(() => { drawQueued = 0; if (state) draw(); });
@@ -9306,7 +8792,6 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         setStatus(found ? `Answer saved for everyone on this ${word} (${found}).`
           : isOrder ? 'Answer saved for everyone on this order, but it has no decision line ("Decision: …").'
           : "Answer saved for everyone on this dispute, but it has no verdict sentence (\"The merchant's claim is …\").", found ? 'ok' : 'warn');
-        desk.onAnswer(text, lines, found || '', GM_getValue(AUTHOR_KEY, ''), own);
         answersChanged();
       };
       const saveAnswer = () => {
@@ -9334,13 +8819,13 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         const lines = isOrder ? [] : reply.lines.length ? reply.lines : inDispute.map(i => i.line);
         GM_deleteValue(replyKey);
         setTimeout(() => {
-          try { storeAnswer(text, lines); setStatus("Claude's answer from claude.ai is saved to the case doc.", 'ok'); }
+          try { storeAnswer(text, lines); setStatus("Claude's answer from claude.ai is saved.", 'ok'); }
           finally { s.autoSaving = false; }
           const nid = disputeIdHere();
           const chat = GM_getValue(CHAT_URL_PREFIX + d.disputeId, '') || (nid ? GM_getValue(CHAT_URL_PREFIX + nid, '') : '');
           if (nid) portalNotes.addAnswer(nid, { text, kind: 'ai', ref: handoffId || String(at || ''), at, chat })
-            .then(() => setStatus("Claude's answer from claude.ai is in Notes below, and in the case doc.", 'ok'))
-            .catch(e => setStatus(`Claude's answer from claude.ai is saved to the case doc, but couldn't be added to Notes (${e.message}).`, 'warn'));
+            .then(() => setStatus("Claude's answer from claude.ai is in Notes below.", 'ok'))
+            .catch(e => setStatus(`Claude's answer from claude.ai is saved on this computer, but couldn't be added to Notes (${e.message}).`, 'warn'));
         }, 0);
         reply = null;
       }
@@ -9389,7 +8874,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         h('p', { class: 'final-text', text: finalText }),
         h('p', { class: 'hint', style: 'margin:4px 0 0', text: `From the answer saved ${shortDate(newest.createdAt)}` }));
       // The duty calculator again, with the research's answers to its questions (from the newest answer): the Chapter 99
-      // codes that result, here and once in the case doc
+      // codes that result
       const calcRuns = Object.values(s.facts || {}).filter(f => f.data?.calc).flatMap(f => f.data.calc).filter(c => !c.error && c.input);
       const calcAgain = (() => {
         if (!newest || !calcRuns.length) return null;
@@ -9404,12 +8889,6 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
           Promise.all(calcRuns.map(c => dutyCalc({ ...c.input, answers }).catch(e => ({ ...c.input, error: e.message, parts: [], questions: [] }))))
             .then(runs => {
               s.calcAgain[key] = { runs };
-              const noted = `zt:calcNoted:${newest.id}`;
-              if (desk.caseDoc() && !desk.dryRun() && !GM_getValue(noted, false)) {
-                GM_setValue(noted, true);
-                desk.docNote(`Duty calculator with the research's answers (${n} answered; it may not be 100% correct, so double-check): ${runs.map(r => `${r.role || 'code'} ${r.code}${r.origin ? ` from ${r.origin}` : ''}: ${r.error || calcCodes(r)}`).join('; ')}.`)
-                  .catch(e => { GM_deleteValue(noted); console.warn('[Tools] calculator note', e); });
-              }
               if (s === state) render();
             });
         }
@@ -9457,115 +8936,31 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
         "The HTS lookups for Claude's prompt are off until the Entry Assistant token is saved in ",
         noteLink('Settings', () => setView('settings')), '.');
 
-      // Links, right under the case: its Front conversation, Slack thread and AI chat. Each is saved to the case
-      // as soon as it's pasted or the box is left; links already on the case are filled in.
-      const known = desk.caseLinks();
-      const saveLinks = async () => {
-        const v = { front: s.frontIn.value.trim(), slack: s.slackIn.value.trim(), chat: s.chatIn.value.trim() };
-        const bad = Object.entries(v).find(([, u]) => u && !/^https?:\/\/\S+$/i.test(u));
-        if (bad) { s.linksMsg.textContent = 'That doesn\'t look like a link (it should start with https://).'; s.linksMsg.className = 'hint err'; return; }
-        const fresh = Object.fromEntries(Object.entries(v).map(([k, u]) => [k, u !== (s.savedLinks?.[k] ?? known[k] ?? '') ? u : '']));
-        if (!Object.values(fresh).some(Boolean)) return;
-        s.linksMsg.textContent = 'Saving…';
-        s.linksMsg.className = 'hint';
-        try {
-          const where = await desk.saveCaseDetails(fresh);
-          s.savedLinks = { ...(s.savedLinks || {}), ...Object.fromEntries(Object.entries(fresh).filter(([, u]) => u)) };
-          s.linksMsg.textContent = where ? `Saved to ${where}.` : desk.dryRun() ? 'Test mode: not saved to the sheet.' : 'The Google Sheet isn\'t set up, so links aren\'t saved.';
-          s.linksMsg.className = where ? 'hint ok' : 'hint';
-        } catch (err) { s.linksMsg.textContent = err.message; s.linksMsg.className = 'hint err'; }
-      };
-      const linkField = (key, label) => s[key] || (s[key] = h('input', { type: 'text', placeholder: label, 'aria-label': label, autocomplete: 'off', spellcheck: 'false',
-        onchange: () => saveLinks(), onpaste: () => setTimeout(() => saveLinks(), 0) }));
-      const frontIn = linkField('frontIn', 'Front conversation link');
-      const slackIn = linkField('slackIn', 'Slack thread link');
-      const chatIn = linkField('chatIn', 'AI chat link (claude.ai)');
-      s.linksMsg = s.linksMsg || h('p', { class: 'hint' });
-      for (const [el, v] of [[frontIn, known.front], [slackIn, known.slack], [chatIn, known.chat || GM_getValue(CHAT_URL_PREFIX + d.disputeId, '')]]) {
-        if (v && !el.value && root.activeElement !== el) el.value = v;   // what's known, without overwriting your typing
-      }
-      const linksSection = h('div', { class: 'section' },
-        h('p', { class: 'label', text: 'Links' }),
-        h('div', { class: 'row' }, frontIn),
-        h('div', { class: 'row', style: 'margin-top:6px' }, slackIn),
-        h('div', { class: 'row', style: 'margin-top:6px' }, chatIn),
-        s.linksMsg.textContent ? s.linksMsg : h('p', { class: 'hint', text: desk.tracking() ? `Saved to the case in ${trackedIn} as soon as you paste one.` : `Saved to the case once ${trackedIn} is set up (Settings).` }));
-
-      // Comments: everyone's comments on the case (the sheet's Comments tab), oldest first, and a box to post
-      // yours, signed with your name; what you're writing is kept here until it's posted.
-      const comments = desk.commentsFor();
-      const draftKey = `desk:commentDraft:${d.disputeId}`;
-      const post = async () => {
-        const text = s.commentIn.value.trim();
-        if (!text) { s.commentNote.textContent = 'Write the comment first.'; s.commentNote.className = 'hint err'; return; }
-        s.postBtn.disabled = true;
-        s.commentNote.textContent = 'Posting…';
-        s.commentNote.className = 'hint';
-        try {
-          await desk.postComment(text);
-          s.commentIn.value = '';
-          GM_deleteValue(draftKey);
-          s.commentNote.textContent = 'Posted to the Google Sheet (Comments) and the case doc.';
-          s.commentNote.className = 'hint ok';
-        } catch (err) { s.commentNote.textContent = `Not posted: ${err.message}`; s.commentNote.className = 'hint err'; }
-        s.postBtn.disabled = false;
-        render();
-      };
-      if (!s.commentIn) {
-        s.commentIn = h('textarea', { class: 'answer', rows: 3, 'aria-label': 'Your comment', placeholder: 'Write a comment on this case (Ctrl+Enter posts it)',
-          oninput: () => GM_setValue(draftKey, s.commentIn.value),
-          onkeydown: e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); post(); } } });
-        s.commentIn.value = GM_getValue(draftKey, '');
-        s.postBtn = h('button', { class: 'secondary', type: 'button', text: 'Post comment', onclick: () => post() });
-        s.commentNote = h('p', { class: 'hint' });
-      }
-      const list = comments?.list || [];
-      const commentSection = h('div', { class: 'section' },
-        h('div', { class: 'row', style: 'align-items:baseline' },
-          h('p', { class: 'label', style: 'margin:0', text: `Comments${list.length ? ` (${list.length})` : ''}` }),
-          desk.tracking() && h('span', { style: 'margin-left:auto' }, noteLink('Refresh', () => desk.loadComments()))),
-        comments?.state === 'loading' ? h('p', { class: 'hint', text: 'Loading the comments on this case…' })
-          : comments?.state === 'error' ? h('p', { class: 'hint err', text: `Couldn't read the comments: ${comments.error}` })
-          : comments?.state === 'off' ? h('p', { class: 'hint', text: 'Set up the Google Sheet (Settings) to see and post comments on the case.' })
-          : !list.length ? h('p', { class: 'hint', text: 'No comments on this case yet.' })
-          : h('div', { class: 'tasks' }, list.map(c => h('div', { style: 'margin-top:8px' },
-            h('p', { class: 'hint', style: 'margin:0', text: `${c.mine ? 'You' : c.who} · ${c.at}` }),
-            h('p', { style: 'margin:2px 0 0;white-space:pre-wrap', text: c.text })))),
-        desk.tracking() && [
-          h('div', { style: 'margin-top:8px' }, s.commentIn),
-          h('div', { class: 'row', style: 'margin-top:6px' }, s.postBtn),
-          s.commentNote.textContent && s.commentNote,
-        ]);
-
-      // The answer we found: the case's Answer cell in the sheet and its doc, with your name
+      // The answer we found, saved with the dispute's answers, with your name
       const foundIn = s.foundIn || (s.foundIn = h('textarea', { class: 'answer', rows: 4, 'aria-label': 'The answer we found', placeholder: 'The answer we found: the decision and why, one sentence up to a paragraph' }));
       const saveDetails = async () => {
         const answer = foundIn.value.trim();
         if (!answer) { setStatus('Write the answer first.', 'err'); return; }
         storeAnswer(`${FINAL_LABEL} ${answer}`, isOrder ? [] : picked.length ? picked.map(i => i.line) : inDispute.map(i => i.line), true);
         foundIn.value = '';
-        setStatus(desk.tracking() && !desk.dryRun() ? `Saved to ${trackedIn}.` : `Saved on this computer (${desk.tracking() ? 'test mode' : `${trackedIn} isn't set up`}).`, 'ok');
         render();
       };
       const detailsSection = h('div', { class: 'section' },
         h('p', { class: 'label', text: 'The answer we found' }),
         foundIn,
         h('div', { class: 'row', style: 'margin-top:6px' }, h('button', { class: 'secondary', type: 'button', text: 'Save', onclick: () => run(saveDetails) })),
-        h('p', { class: 'hint', text: !desk.tracking() ? 'Saved on this computer.'
-          : "It goes in the case's Answer cell in the Google Sheet and in its doc, with your name." }));
+        h('p', { class: 'hint', text: 'Saved with the answers on this dispute, with your name.' }));
 
       desk.setPageData(d);
-      const deskCard = desk.card(noteLink);
+      const deskCard = desk.card();
       // With Claude Code research set up (the same test as its button), Claude's answer comes first, right under the
       // case; otherwise it stays further down, under the research inputs
       const answerFirst = !!(desk.researchOn() || cfg().routineId || cfg().routineToken);
       if (isOrder) {
-        rest.replaceChildren(...[deskCard, answerFirst && answerSection, linksSection, commentSection, orderSection, !answerFirst && answerSection, detailsSection, tokenHint].filter(Boolean));
+        rest.replaceChildren(...[deskCard, answerFirst && answerSection, orderSection, !answerFirst && answerSection, detailsSection, tokenHint].filter(Boolean));
       } else rest.replaceChildren(...[
         deskCard,
         answerFirst && answerSection,
-        linksSection,
-        commentSection,
         h('div', { class: 'section' },
           h('p', { class: 'label', text: 'Lines to research' }),
           inDispute.length > 0
@@ -9625,9 +9020,8 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       }
     }
 
-    // The same prompt as Open in Claude, put in the sheet's Research tab for Claude Code, with the documents as
-    // links. Claude Code researches it (web search, Entry Assistant) and sends its answer back to the sheet and the
-    // case doc, and this panel picks it up and saves it with the shared answers.
+    // The same prompt as Open in Claude, sent to Claude Code with the documents as links. Claude Code researches it
+    // (web search, Entry Assistant), and its answer is read back from its session and added to Notes.
     // Sent right away: the cloud session runs its own Entry Assistant lookups, so the panel's aren't waited for
     async function sendToClaudeCode({ openTab = true, ifDone = 'ask' } = {}) {
       const d = await freshData();
@@ -9635,12 +9029,11 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       const prompt = promptFor(d, docs.map(x => x.name));
       const lines = d.kind === 'workOrder' ? [] : d.items.map(i => i.line);
       setStatus('Sending to Claude Code…');
-      const withLog = GM_getValue(RESEARCH_LOG_KEY, false) === true ? `${prompt}\n\n## Research log\nAlso write your full research log to \`log.md\` in the request's folder: every search you ran, every page, document and source you opened (with its link) and what it showed, in order, and how you reasoned from them to the decision. The worker adds it to the case doc under your answer.` : prompt;
-      const r = await desk.queueResearch({ prompt: withLog, docs, lines, label: d.kind === 'workOrder' ? d.label : 'Duty dispute', openTab, ifDone });
+      const r = await desk.queueResearch({ prompt, docs, lines, label: d.kind === 'workOrder' ? d.label : 'Duty dispute', openTab, ifDone });
       if (r?.skipped) { setStatus(`Not sent again. ${r.why}`, 'warn'); return r; }
       markSent(d.disputeId, d.items);
       render();
-      setStatus(r.session ? 'Sent to Claude Code. Its research session opened in a new tab; its answer is added to Notes below (and the case doc) when it finishes.'
+      setStatus(r.session ? 'Sent to Claude Code. Its research session opened in a new tab; its answer is added to Notes below when it finishes.'
         : `The cloud session didn't start${r.fireError ? ` (${r.fireError})` : ''}, so nothing is researching it. Press Research in Claude Code to try again.`, r.session ? 'ok' : 'warn');
       return r;
     }
@@ -9660,7 +9053,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     }
 
     // ---- Quick patent check: one question only, is the drug on this case patented in the US? It goes to Claude Code
-    // like research, filed as a "Patent check" request, and its answer lands in the case doc and Answer cell the same
+    // like research, filed as a "Patent check" request, and its answer lands in Notes the same
     // way. It never counts as the case's research.
     function patentPrompt(d) {
       const wo = d.kind === 'workOrder';
@@ -9702,7 +9095,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       const d = await freshData();
       setStatus('Sending the patent check to Claude Code…');
       const r = await desk.queueResearch({ prompt: patentPrompt(d), docs: [], lines: [], label: PATENT_KIND, openTab, ifDone: 'go', task: 'patent' });
-      setStatus(r.session ? 'Patent check sent to Claude Code. Its answer shows up in the case doc and the Answer cell.'
+      setStatus(r.session ? 'Patent check sent to Claude Code. Its answer is added to Notes when it finishes.'
         : `The patent check didn't start${r.fireError ? ` (${r.fireError})` : ''}.`, r.session ? 'ok' : 'warn');
       return r;
     }
@@ -9786,12 +9179,24 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     GM_setValue(CONFIG_KEY, c);
     GM_setValue('zt:retiredTrackingGone', true);
   }
+  // Before 8.2.0 cases were tracked in a Google Sheet (with a Google Doc each): its address and secret, its prompts,
+  // comment drafts and what was read from it are removed once from this computer
+  function dropGoogleSheet() {
+    if (GM_getValue('zt:googleSheetGone', false)) return;
+    const old = /^(desk:(prompts|imported|commentDraft:|resolved:)|zt:(calcNoted:|researchLog$))/;
+    for (const k of GM_listValues()) if (old.test(k)) GM_deleteValue(k);
+    const c = GM_getValue(CONFIG_KEY, {});
+    for (const k of ['sheetsUrl', 'sheetsSecret']) delete c[k];
+    GM_setValue(CONFIG_KEY, c);
+    GM_setValue('zt:googleSheetGone', true);
+  }
 
   function initDashboard() {
     // Shows in DevTools (F12 > Console), so it's easy to confirm the script is running at all
     console.info(`[Dispute Researcher] v${typeof GM_info !== 'undefined' ? GM_info.script.version : '?'} running on ${location.pathname}`);
     purgeSometimes(purgeOldHandoffs, purgeOldRecords, purgeOldReports);
     dropRetiredTracking();
+    dropGoogleSheet();
     trimStoredAnswers();
     let ui = null;
     let lastPath = null;
@@ -9877,7 +9282,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
       try { m = JSON.parse(e.detail); } catch { return; }
       try {
         let result;
-        if (m.cmd === 'ping') result = { version: typeof GM_info !== 'undefined' ? GM_info.script.version : '?', sheet: desk.sheetsOn(), path: location.pathname };
+        if (m.cmd === 'ping') result = { version: typeof GM_info !== 'undefined' ? GM_info.script.version : '?', path: location.pathname };
         else if (m.cmd === 'research') {
           if (!isCasePage()) throw new Error('Not on a dispute or work order page.');
           ui = ui || createPanel();
@@ -9906,7 +9311,7 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
   // Fill reports and kept answers go once the dashboard has used them, or after a week
   function purgeOldReports() {
     for (const key of GM_listValues()) {
-      if (!key.startsWith(FILL_PREFIX) && !key.startsWith(REPLY_PREFIX) && !key.startsWith(CHAT_REPLY_PREFIX)) continue;
+      if (![FILL_PREFIX, REPLY_PREFIX, CHAT_REPLY_PREFIX, CC_WANT_PREFIX, CC_RESULT_PREFIX].some(p => key.startsWith(p))) continue;
       const v = GM_getValue(key, null);
       if (!v || Date.now() - (v.at || 0) > REPORT_TTL_MS) GM_deleteValue(key);
     }
@@ -10074,9 +9479,29 @@ Portal mode: ${portal.mode().toUpperCase()}`)) return;
     }, 2500);
   }
 
+  // A Claude Code research session open in this tab: once it has answered, its answer is kept for the dashboard (in
+  // case the dashboard can't read it from claude.ai itself). Checked every 20 seconds, only while it's wanted.
+  function relayCodeSession() {
+    let busy = false;
+    setInterval(async () => {
+      const sid = ccSessionId((location.pathname.match(/^\/code\/(session_[A-Za-z0-9]+)/) || [])[1]);
+      if (busy || !sid || !GM_getValue(CC_WANT_PREFIX + sid, null) || GM_getValue(CC_RESULT_PREFIX + sid, null)) return;
+      busy = true;
+      try {
+        const r = await fetch(ccEventsUrl(sid).replace('https://claude.ai', ''), { credentials: 'include', headers: CC_HEADERS });
+        if (r.ok) {
+          const o = ccOutcome(await r.json());
+          if (o.text || o.failed) GM_setValue(CC_RESULT_PREFIX + sid, { ...o, at: Date.now() });
+        }
+      } catch (e) { console.warn('[Dispute Researcher] reading the Claude Code session', e); }
+      busy = false;
+    }, 20000);
+  }
+
   function initClaude() {
     purgeOldHandoffs();
     purgeOldReports();
+    relayCodeSession();
     let id = (INITIAL_HASH.match(/zdr=([a-z0-9]+)/i) || [])[1] || '';
     if (id) history.replaceState(history.state, '', location.pathname + location.search);
     else id = tabPending.get();

@@ -1,0 +1,40 @@
+# Publishes zonos-dispute-researcher.user.js to the secret gist that Tampermonkey installs and updates from (the repo
+# is private, so its own raw links don't work for Tampermonkey), on every push to main that changes it.
+# That needs the GIST_TOKEN secret: a token with only the "gist" scope.
+name: Publish to the gist
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - zonos-dispute-researcher.user.js
+      - .github/workflows/publish-gist.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-gist
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish to the gist
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: 9dd13b6c4c3ea4d1d6a876d45002c0a3
+        run: |
+          if [ -z "$GIST_TOKEN" ]; then
+            echo "No GIST_TOKEN secret: the gist wasn't updated (publish it by hand, or add the secret)."
+            exit 0
+          fi
+          jq -n --rawfile a zonos-dispute-researcher.user.js \
+            '{files: {"zonos-dispute-researcher.user.js": {content: $a}}}' > gist.json
+          curl -fsS -X PATCH -H "Authorization: Bearer $GIST_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/gists/$GIST_ID" --data @gist.json -o /dev/null
+          echo "Published $(grep -m1 -oP '^// @version\s+\K\S+' zonos-dispute-researcher.user.js) to the gist."
